@@ -105,7 +105,31 @@ final class SecurityHardeningAcceptanceTest extends TestCase
             $tokens = new ApiTokenRepository($db);
             $own = $tokens->create($owner, 'api', ['content:read']);
             $foreign = $tokens->create($other, 'api', ['content:read']);
-            $session = $tokens->create($owner, 'admin-session', ['*']);
+            $session = $tokens->create($owner, 'admin-session', ['*'], new \DateTimeImmutable('+1 hour'));
+            $sessions = new \CajeerEngine\Database\Repository\UserSessionRepository($db);
+            $sessions->register($session['id'], $owner, 'local', Request::create('/api/v1/auth/login'), $session['expires_at']);
+            $config = $db->config();
+            $auth = new \CajeerEngine\Security\AuthService($config, $users, $tokens,
+                new \CajeerEngine\Database\Repository\AuditLogRepository($db),
+                new \CajeerEngine\Security\PasswordHasher($config), new \CajeerEngine\Security\TwoFactorTotp(), $sessions);
+            $authenticate = static function (array $headers) use ($auth, $session): ?array {
+                $request = Request::create('/api/v1/auth/me', 'GET', [], ['ce_session'=>$session['plain_token']]);
+                foreach ($headers as $name=>$value) $request->headers->set($name, $value);
+                return $auth->authenticateRequest($request);
+            };
+            self::assertSame($session['id'], $authenticate([])['token_id']);
+            self::assertSame($session['id'], $authenticate(['Authorization'=>''])['token_id']);
+            self::assertSame($own['id'], $authenticate(['Authorization'=>'Bearer '.$own['plain_token']])['token_id']);
+            self::assertSame($own['id'], $authenticate(['X-API-Token'=>$own['plain_token']])['token_id']);
+            foreach ([
+                ['Authorization'=>'Bearer '.$own['plain_token'], 'X-API-Token'=>'invalid'],
+                ['Authorization'=>'Bearer '.$own['plain_token'], 'X-API-Token'=>$own['plain_token']],
+                ['Authorization'=>['Bearer '.$own['plain_token'], 'Bearer '.$foreign['plain_token']]],
+                ['X-API-Token'=>[$own['plain_token'], $foreign['plain_token']]],
+                ['X-API-Token'=>''], ['X-API-Token'=>'invalid'], ['Authorization'=>'Bearer   '],
+                ['Authorization'=>'Basic invalid'],
+            ] as $headers) self::assertNull($authenticate($headers));
+            self::assertSame($session['id'], $authenticate([])['token_id']);
             $controller = new ApiTokenController($tokens);
             $request = Request::create('/api/v1/api-tokens/'.$foreign['id'], 'DELETE');
             $request->attributes->set('auth', ['user_id'=>$owner, 'scopes'=>['*']]);

@@ -33,6 +33,9 @@ if (!$result['ok']) throw new RuntimeException('Fixture install failed');
     'FORUM_SMTP_HOST'=>'127.0.0.1','FORUM_SMTP_PORT'=>'1025','FORUM_SMTP_SECURITY'=>'plain',
     'FORUM_SMTP_FROM'=>'forum@example.test','FORUM_SMTP_USERNAME'=>'','FORUM_SMTP_PASSWORD'=>'',
     'FORUM_SPAM_REGISTRATIONS_HOUR'=>'100','FORUM_SPAM_REGISTRATIONS_GLOBAL_HOUR'=>'200','FORUM_SPAM_NEW_PRIVATE_10MIN'=>'100','FORUM_SPAM_NEW_THREADS_HOUR'=>'100','FORUM_SPAM_NEW_REPLIES_10MIN'=>'60','FORUM_SPAM_THREADS_HOUR'=>'100','FORUM_SPAM_REPLIES_10MIN'=>'200','RATE_LIMIT_AUTH'=>'160','RATE_LIMIT_GLOBAL'=>'1000','RATE_LIMIT_WINDOW_SECONDS'=>'600',
+    // The full 2FA lifecycle intentionally performs more than eight logins for one account.
+    // Keep an actual finite account/network quota, exercised separately by the HTTP suite.
+    'RATE_LIMIT_LOGIN_PAIR'=>'20','RATE_LIMIT_LOGIN_ACCOUNT'=>'30',
     'PASSWORD_ARGON2_MEMORY'=>'8192','PASSWORD_ARGON2_TIME'=>'2',
 ],$root.'/.env.example');
 echo "Fixture installed ($driver)\n";

@@ -43,6 +43,15 @@ final readonly class S3CompatibleDisk implements StorageDiskInterface
         return $response['body'];
     }
 
+    /** Read no more than the caller's trusted size limit (plus one detection byte). */
+    public function getBounded(string $path, int $maxBytes): string
+    {
+        if ($maxBytes < 0 || $maxBytes === PHP_INT_MAX) {
+            throw new \InvalidArgumentException('Invalid S3 byte limit');
+        }
+        return $this->request('GET', $path, maxBytes: $maxBytes)['body'];
+    }
+
     public function exists(string $path): bool
     {
         try {
@@ -95,7 +104,7 @@ final readonly class S3CompatibleDisk implements StorageDiskInterface
     }
 
     /** @return array{status:int,headers:list<string>,body:string} */
-    private function request(string $method, string $path, string $body = '', array $extraHeaders = []): array
+    private function request(string $method, string $path, string $body = '', array $extraHeaders = [], ?int $maxBytes = null): array
     {
         $method = strtoupper($method);
         $path = $this->normalizePath($path);
@@ -158,6 +167,37 @@ final readonly class S3CompatibleDisk implements StorageDiskInterface
                 'timeout' => (float) ($this->config['timeout'] ?? 15),
             ],
         ]);
+
+        if ($maxBytes !== null) {
+            // Do not download the full body and only then compare its size.
+            // The same SigV4 request and no-redirect policy apply to bounded reads.
+            $stream = @fopen($url, 'rb', false, $context);
+            if ($stream === false) throw new \RuntimeException('S3 bounded request failed without HTTP response');
+            try {
+                $metadata = stream_get_meta_data($stream);
+                $responseHeaders = $metadata['wrapper_data'] ?? [];
+                $status = $this->statusCode($responseHeaders);
+                if ($status !== 200) throw new \RuntimeException('S3 bounded request failed: HTTP '.$status);
+                $declared = null;
+                foreach ($responseHeaders as $header) {
+                    if (stripos($header, 'Content-Length:') !== 0) continue;
+                    $length = trim(substr($header, strlen('Content-Length:')));
+                    if (!preg_match('/^[0-9]+$/D', $length)) throw new \RuntimeException('Invalid S3 Content-Length');
+                    if ((float)$length > $maxBytes) throw new \RuntimeException('S3 object exceeds byte limit');
+                    if ($declared !== null && $declared !== (int)$length) throw new \RuntimeException('Conflicting S3 Content-Length');
+                    $declared = (int)$length;
+                }
+                $result = @stream_get_contents($stream, $maxBytes + 1);
+                if ($result === false || (stream_get_meta_data($stream)['timed_out'] ?? false)) {
+                    throw new \RuntimeException('S3 bounded read failed');
+                }
+                if (strlen($result) > $maxBytes) throw new \RuntimeException('S3 object exceeds byte limit');
+                if (!feof($stream) || ($declared !== null && strlen($result) !== $declared)) {
+                    throw new \RuntimeException('Incomplete S3 object');
+                }
+                return ['status'=>$status, 'headers'=>$responseHeaders, 'body'=>$result];
+            } finally { fclose($stream); }
+        }
 
         $result = @file_get_contents($url, false, $context);
         if ($result === false) {

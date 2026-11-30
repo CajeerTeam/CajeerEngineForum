@@ -2,6 +2,8 @@
 """Run actual 0031 migration and production repository statements on SQLite."""
 import re
 import sqlite3
+import subprocess
+import json
 import tempfile
 import uuid
 from pathlib import Path
@@ -65,15 +67,19 @@ with tempfile.TemporaryDirectory(prefix='forum-poll-') as tmp:
     assert db.execute('SELECT accepted_post_id FROM ce_forum_questions WHERE thread_id=?',(q,)).fetchone()==(answer,)
     # The accepted event is persisted with the decision, then promoted by the shared worker.
     notify=(ROOT/'core/Forum/Repository/NotificationRepository.php').read_text()
-    feed=re.search(r'private const FEED="(.*?)";',notify).group(1)
+    # Current repository pushes recipient and state predicates into both UNION branches.
+    feed=re.search(r'\$feed="(.*?)";',notify).group(1).replace('$predicate','recipient_id=? AND state=1')
+    assert feed.count('recipient_id=? AND state=1')==2
+    pending_query,pending_args=json.loads(subprocess.check_output(['php','-r',
+        r'require "core/Forum/Repository/Repository.php"; require "core/Forum/Repository/NotificationRepository.php"; echo json_encode(\CajeerEngine\Forum\Repository\NotificationRepository::pendingQuery(100));'],cwd=ROOT))
     enqueue="INSERT INTO ce_forum_answer_notifications(event_id,recipient_id,actor_id,post_id) SELECT ?,u.id,?,? FROM ce_users u WHERE u.id=? AND u.status='active' AND COALESCE((SELECT pref.accepted FROM ce_forum_notification_preferences pref WHERE pref.user_id=u.id),1)=1"
     event=uid();db.execute(enqueue,(event,owner,answer,answerer));reject(db,enqueue,(uid(),owner,answer,answerer))
-    assert db.execute('SELECT event_id,recipient_id,kind FROM '+feed+' n WHERE state=0').fetchall()==[(event,answerer,'accepted')]
+    assert db.execute(pending_query,pending_args).fetchall()==[(event,answerer,'accepted')]
     db.execute('UPDATE ce_forum_answer_notifications SET state=1 WHERE event_id=? AND recipient_id=? AND state=0',(event,answerer))
-    assert db.execute('SELECT COUNT(*) FROM '+feed+' n JOIN ce_forum_posts p ON p.id=n.post_id JOIN ce_forum_threads t ON t.id=p.thread_id WHERE n.recipient_id=? AND n.state=1 AND t.board_id=? AND n.is_read=0',(answerer,board)).fetchone()==(1,)
-    assert db.execute('SELECT COUNT(*) FROM '+feed+' n WHERE n.recipient_id=? AND n.state=1',(owner,)).fetchone()==(0,)
+    assert db.execute('SELECT COUNT(*) FROM '+feed+' n JOIN ce_forum_posts p ON p.id=n.post_id JOIN ce_forum_threads t ON t.id=p.thread_id WHERE n.recipient_id=? AND n.state=1 AND t.board_id=? AND n.is_read=0',(answerer,answerer,answerer,board)).fetchone()==(1,)
+    assert db.execute('SELECT COUNT(*) FROM '+feed+' n WHERE n.recipient_id=? AND n.state=1',(owner,owner,owner)).fetchone()==(0,)
     db.execute('UPDATE ce_forum_answer_notifications SET is_read=1 WHERE event_id=? AND recipient_id=? AND state=1',(event,answerer))
-    assert db.execute('SELECT is_read FROM '+feed+' n WHERE event_id=?',(event,)).fetchone()==(1,)
+    assert db.execute('SELECT is_read FROM '+feed+' n WHERE event_id=?',(answerer,answerer,event)).fetchone()==(1,)
     db.commit()
     detach=sql('UPDATE ce_forum_questions SET accepted_post_id=NULL');clear=next(text for _,text in re.findall(r"(['\"])([^\n]*?)\1",source) if text=='DELETE FROM ce_forum_answer_votes WHERE post_id=?')
     db.execute(detach,(q,answer));db.execute(clear,(answer,));db.execute('DELETE FROM ce_forum_answer_notifications WHERE post_id=?',(answer,));db.execute('UPDATE ce_forum_posts SET thread_id=?,ordinal=2,read_sequence=4 WHERE id=?',(ordinary,answer));db.rollback()

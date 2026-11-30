@@ -98,19 +98,25 @@ final readonly class AuthService
     public function authenticateRequest(Request $request): ?array
     {
         $authorization = (string) $request->headers->get('Authorization', '');
-        $token = '';
-        if (preg_match('/^Bearer\s+(.+)$/i', $authorization, $m)) {
-            $token = trim($m[1]);
-        } elseif ($authorization !== '') { return null; }
-        if ($token === '') {
+        $hasApiToken = $request->headers->has('X-API-Token');
+        // Explicit credentials are mutually exclusive. Never fall back to a cookie
+        // after a malformed explicit credential, including an empty X-API-Token.
+        // An empty Authorization value is permitted for FastCGI compatibility.
+        if (count($request->headers->all('Authorization')) > 1
+            || count($request->headers->all('X-API-Token')) > 1
+            || ($authorization !== '' && $hasApiToken)) return null;
+        $cookie = false;
+        if ($authorization !== '') {
+            if (!preg_match('/^Bearer[ \t]+([^\s,]+)$/iD', $authorization, $m)) return null;
+            $token = $m[1];
+        } elseif ($hasApiToken) {
             $token = (string) $request->headers->get('X-API-Token', '');
-        }
-        if ($token === '') {
+            if (!preg_match('/^ce_[a-f0-9]{64}$/D', $token)) return null;
+        } else {
             $token = (string) $request->cookies->get('ce_session', '');
             $cookie = true;
         }
-        if ($token === '') { return null; }
-        $cookie = $cookie ?? false;
+        if ($token === '') return null;
 
         // External JWTs never masquerade as local opaque API tokens or browser cookies.
         if (!$cookie && preg_match('/^Bearer\s+/i', $authorization) === 1 && !str_starts_with($token, 'ce_')) {

@@ -260,6 +260,23 @@ class NetworkTests(unittest.TestCase):
             for state in self.rate_limit_dir.glob(bucket + '-*.json'):
                 state.unlink()
 
+    def wait_for_background(self, client, admin, probe, label, timeout=35):
+        """The real scheduler coalesces durable wakeups into ten-second UTC slots.
+
+        Observe the actual result rather than assuming a second /queue/work call
+        in the same slot schedules a new job. No retries of failed writes.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            result = client.call('POST', '/queue/work', 200, {'limit': 10}, token=admin)
+            self.assertEqual(0, result['failed'], f'{label}: worker errors {result.get("errors", [])}')
+            value = probe(result)
+            if value:
+                return value
+            if time.monotonic() >= deadline:
+                self.fail(f'{label}: background work not confirmed within {timeout}s')
+            time.sleep(.5)
+
     def activated(self, client):
         email = unique_email()
         reg = client.call('POST', '/forum/register', 201, {'name': 'Network member', 'email': email, 'password': PASSWORD})
@@ -768,6 +785,9 @@ class NetworkTests(unittest.TestCase):
                 self.assertEqual(0,result['failed'])
                 if result['forum_notifications_processed']==0: return
             self.fail('Notification outbox did not drain')
+        self.wait_for_background(c,admin,
+            lambda _: c.call('GET',inbox+'?count_only=1',token=owner)['unread'] >= 5,
+            'initial notification outbox')
         drain()
         data=c.call('GET',inbox,token=owner); items=data['items']
         self.assertEqual(5,data['unread']);self.assertCountEqual(['reply','mention','quote','reaction','moderation'],[x['kind'] for x in items])
@@ -789,6 +809,10 @@ class NetworkTests(unittest.TestCase):
         c.call('POST',mark,404,{'id':item['id']},token=owner)
         # Pending mention is discarded when the target is inaccessible at dispatch.
         secret=c.call('POST',f'/forum/boards/{board}/threads',201,{'title':'Secret notification','body':f'@{{{recipient}}}'},token=admin)['id']
+        # Prove dispatch happened while access was revoked, rather than passing
+        # the negative assertion merely because the next queue slot is not due.
+        self.wait_for_background(c,admin,lambda r: r['forum_notifications_processed'] > 0,
+            'discard inaccessible notification')
         drain()
         c.call('PUT',acl,200,{'visibility':old['visibility'],'rules':old['rules']},token=admin)
         self.assertEqual(5,len(c.call('GET',inbox,token=owner)['items']))
@@ -824,7 +848,7 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual('email',c.call('GET',settings,token=subscriber)['boards'][0]['mode'])
         thread=c.call('POST',f'/forum/boards/{board}/threads',201,{'title':'Mail private title','body':'Mail private body'},token=admin)['id']
         self.assertEqual(1,int(c.call('GET',settings,token=subscriber)['delivery']['pending']))
-        result=c.call('POST','/queue/work',200,{'limit':10},token=admin)
+        result=self.wait_for_background(c,admin,lambda r: r if r['forum_mail']['sent'] else None,'initial subscription mail')
         self.assertEqual(1,result['forum_mail']['sent']); self.assertEqual(0,result['failed'])
         url,token=mail_link(email,'/forum/unsubscribe',self.base)
         self.assertEqual(1,int(c.call('GET',settings,token=subscriber)['delivery']['sent']))
@@ -843,8 +867,10 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual('internal',c.call('GET','/forum/threads/'+thread,token=subscriber)['thread']['watch_mode'])
         # New board topics generate in-app notifications after opting out of email.
         topic=c.call('POST',f'/forum/boards/{board}/threads',201,{'title':'New board notification','body':'New topic'},token=admin)['id']
-        c.call('POST','/queue/work',200,{'limit':10},token=admin)
-        self.assertTrue(any(n['thread_id']==topic and n['subscription_kind']=='board' for n in c.call('GET','/forum/notifications',token=subscriber)['items']))
+        self.wait_for_background(c, admin,
+            lambda _: any(n['thread_id']==topic and n['subscription_kind']=='board'
+                          for n in c.call('GET','/forum/notifications',token=subscriber)['items']),
+            'board watch notification')
         # Auto-watch never overwrites an explicit mode.
         c.call('PUT',tpath,200,{'enabled':True,'mode':'none'},token=subscriber)
         c.call('POST','/forum/threads/'+thread+'/posts',201,{'body':'Own response'},token=subscriber)
@@ -857,8 +883,11 @@ class NetworkTests(unittest.TestCase):
         c.call('PUT',acl,200,{'visibility':'hidden','rules':[]},token=admin)
         self.assertEqual([],c.call('GET',settings,token=other)['boards'])
         self.assertEqual(0,c.call('GET',settings,token=other)['delivery']['pending'])
-        result=c.call('POST','/queue/work',200,{'limit':10},token=admin)
-        self.assertEqual(1,result['forum_mail']['cancelled']);self.assertEqual(0,result['forum_mail']['sent'])
+        def cancelled_mail(result):
+            self.assertEqual(0,result['forum_mail']['sent'],'Mail sent after ACL revocation')
+            return result if result['forum_mail']['cancelled'] else None
+        result=self.wait_for_background(c,admin,cancelled_mail,'cancel inaccessible queued email')
+        self.assertEqual(1,result['forum_mail']['cancelled'])
         c.call('PUT',acl,200,{'visibility':'public','rules':[]},token=admin)
         for t in (thread,topic):
             c.call('POST','/forum/threads/'+t+'/moderate',200,{'action':'delete'},token=admin)
@@ -1034,10 +1063,8 @@ class NetworkTests(unittest.TestCase):
         c=Client(self.base);admin=c.assured_login(ADMIN, ADMIN_PASSWORD)
         email=unique_email();member=c.call('POST','/users',201,{'email':email,'name':'Media member','password':PASSWORD,'roles':['forum-member']},token=admin)['id'];other=c.login(email)[0]['data']['access_token']
         raw=profile_png();aid=c.upload_attachment('photo.png',raw,admin)['id'];path='/forum/attachments/'+aid
-        for _ in range(4):
-            c.call('POST','/queue/work',200,{'limit':10},token=admin)
-            if c.call('GET',path,token=admin)['variants']:break
-        variants=c.call('GET',path,token=admin)['variants'];self.assertEqual(set(variants),{'thumbnail','medium','large'})
+        variants=self.wait_for_background(c,admin,lambda _: c.call('GET',path,token=admin)['variants'],'initial image variants')
+        self.assertEqual(set(variants),{'thumbnail','medium','large'})
         self.assertEqual((2,2),(variants['thumbnail']['width'],variants['thumbnail']['height']))
         self.assertTrue(c.image_variant(aid,token=admin).startswith(b'\x89PNG'));self.assertEqual(raw,c.download_attachment(aid,admin))
         c.call('GET',path+'/image/thumbnail',404,token=other);c.call('GET',path+'/image/thumbnail',404)
@@ -1046,11 +1073,13 @@ class NetworkTests(unittest.TestCase):
         cat=c.call('POST','/forum/categories',201,{'name':'Media hidden','description':''},token=admin)['id'];hidden=c.call('POST','/forum/categories/'+cat+'/boards',201,{'name':'Media hidden board','description':''},token=admin)['id'];c.call('PUT','/forum/categories/'+cat+'/permissions',200,{'visibility':'hidden','rules':[]},token=admin)
         c.call('POST','/forum/thread-actions/bulk',200,{'thread_ids':[thread],'action':'move','board_id':hidden},token=admin);c.call('GET',path+'/image/large',404,token=other)
         c.call('GET','/forum/media/status',403,token=other);self.assertTrue(c.call('GET','/forum/media/status',token=admin)['processor_available'])
-        c.call('POST',path+'/image/retry',200,token=admin);c.call('POST','/queue/work',200,{'limit':10},token=admin);self.assertTrue(c.image_variant(aid,token=admin))
+        c.call('POST',path+'/image/retry',200,token=admin)
+        self.assertFalse(c.call('GET',path,token=admin)['variants'])
+        rebuilt=self.wait_for_background(c,admin,lambda _: c.call('GET',path,token=admin)['variants'],'retried image variants')
+        self.assertEqual(set(rebuilt),{'thumbnail','medium','large'})
+        self.assertTrue(c.image_variant(aid,token=admin))
         private=c.upload_attachment('private.png',raw,admin)['id'];conv=c.call('POST','/forum/conversations',201,{'kind':'direct','title':'Image conversation','participant_ids':[member],'body':'image{'+private+'}','attachment_ids':[private]},token=admin)['id'];cp='/forum/conversations/'+conv
-        for _ in range(4):
-            c.call('POST','/queue/work',200,{'limit':10},token=admin)
-            if c.call('GET','/forum/attachments/'+private,token=admin)['variants']:break
+        self.wait_for_background(c,admin,lambda _: c.call('GET','/forum/attachments/'+private,token=admin)['variants'],'conversation image variants')
         self.assertTrue(c.image_variant(private,token=other));c.call('GET','/forum/attachments/'+private+'/image/thumbnail',404)
         c.call('POST',cp+'/leave',200,token=other);c.call('GET','/forum/attachments/'+private+'/image/thumbnail',404,token=other)
         c.call('POST',url+'/moderate',200,{'action':'delete'},token=admin);c.call('GET',path+'/image/thumbnail',404,token=admin)
@@ -1085,10 +1114,9 @@ class NetworkTests(unittest.TestCase):
         c.call('PUT',qp+'/accepted-answer',404,{'post_id':first},token=admin);c.call('PUT',qp+'/accepted-answer',403,{'post_id':reply},token=other)
         c.call('PUT',qp+'/accepted-answer',200,{'post_id':reply},token=admin);c.call('PUT',qp+'/accepted-answer',200,{'post_id':reply},token=admin)
         self.assertIn(q,[x['id'] for x in c.call('GET','/forum/questions?status=solved')]);self.assertEqual(reply,c.call('GET',qp)['interaction']['question']['accepted_post_id'])
-        for _ in range(10):
-            c.call('POST','/queue/work',200,{'limit':10},token=admin)
-            items=[n for n in c.call('GET','/forum/notifications',token=other)['items'] if n['kind']=='accepted']
-            if items:break
+        items=self.wait_for_background(c,admin,
+            lambda _: [n for n in c.call('GET','/forum/notifications',token=other)['items'] if n['kind']=='accepted'],
+            'accepted answer notification')
         self.assertEqual(1,len(items));self.assertEqual(reply,items[0]['post_id']);c.call('POST','/forum/notifications/read',200,{'id':items[0]['id']},token=other)
         c.call('POST',qp+'/merge',409,{'source_ids':[poll]},token=admin)
         target=c.call('POST',create,201,{'title':'Ordinary target','body':'Target'},token=admin)['id']
@@ -1185,7 +1213,15 @@ class NetworkTests(unittest.TestCase):
         warning=sanction('warning',points=5);history=c.call('GET','/forum/sanctions',token=member);self.assertTrue(any(r['source_warning_id']==warning and r['kind']=='posting' and r['active'] for r in history));c.call('POST',topic+'/posts',403,{'body':'Auto blocked'},token=member);revoke(warning)
         ban=sanction('suspension');c.call('GET','/auth/me',401,token=member);limited=c.login(email)[0]['data'];self.assertTrue(limited['suspended']);member=limited['access_token'];c.call('GET','/forum/account/profile',403,token=member);c.call('POST',topic+'/posts',403,{'body':'Suspended'},token=member);c.call('GET','/forum/sanctions',200,token=member)
         appeal=c.call('POST',sp+ban+'/appeal',201,{'body':'Please reconsider'},token=member);self.assertEqual(appeal,c.call('POST',sp+ban+'/appeal',201,{'body':'Please reconsider'},token=member));c.call('POST',sp+ban+'/appeal',409,{'body':'Different appeal'},token=member)
-        c.call('POST',sp+ban+'/appeal/decision',200,{'status':'accepted','reason':'Restored access'},token=admin);self.assertFalse(c.call('GET','/auth/me',token=member)['suspended']);c.call('POST',topic+'/posts',201,{'body':'Allowed again'},token=member)
+        c.call('POST',sp+ban+'/appeal/decision',200,{'status':'accepted','reason':'Restored access'},token=admin)
+        self.assertFalse(c.call('GET','/auth/me',token=member)['suspended'])
+        # A token issued during suspension has an empty scope ceiling. Never
+        # silently expand that credential after an appeal; authenticate anew.
+        self.assertEqual([],c.call('GET','/auth/me',token=member)['scopes'])
+        c.call('POST',topic+'/posts',403,{'body':'Old restricted token'},token=member)
+        member=c.login(email)[0]['data']['access_token']
+        self.assertFalse(c.call('GET','/auth/me',token=member)['suspended'])
+        c.call('POST',topic+'/posts',201,{'body':'Allowed again'},token=member)
 
     def test_22_antispam(self):
         c=Client(self.base);admin=c.assured_login(ADMIN, ADMIN_PASSWORD);email=unique_email()
@@ -1359,6 +1395,12 @@ class NetworkTests(unittest.TestCase):
             browser.call('GET','/auth/me',401,headers={'Authorization':invalid})
         browser.call('GET','/auth/me',401,headers={'X-API-Token':'invalid'})
         browser.call('GET','/auth/me',401,headers={'Authorization':'Bearer '+bearer,'X-API-Token':'invalid'})
+        browser.call('GET','/auth/me',401,headers={'Authorization':'Bearer '+bearer,'X-API-Token':bearer})
+        browser.call('GET','/auth/me',401,headers={'X-API-Token':''})
+        browser.call('GET','/auth/me',401,headers={'Authorization':'Bearer    '})
+        browser.call('GET','/auth/me',200,headers={'Authorization':''})
+        browser.call('GET','/auth/me',200,headers={'Authorization':'Bearer '+bearer})
+        browser.call('GET','/auth/me',200,headers={'X-API-Token':bearer})
         browser.call('GET','/auth/me')
         browser.call('POST','/forum/acp/maintenance',403,{'action':'cleanup_uploads'})
         browser.call('POST','/forum/acp/maintenance',403,{'action':'cleanup_uploads'},headers={'X-CSRF-Token':'0'*64})
@@ -1411,6 +1453,18 @@ class NetworkTests(unittest.TestCase):
         self.assertNotIn('<script>'+xss_marker+'</script>',html)
         self.assertNotIn('onerror="alert(1234)"',html)
         self.assertIn('&lt;script&gt;',html)
+
+    def test_98_login_pair_rate_limit(self):
+        # The fixture has a 20-attempt pair quota; exercise the real middleware
+        # independently of the intentionally long MFA lifecycle in test_01.
+        c = Client(self.base)
+        email, _, _ = self.activated(c)  # two login requests already counted
+        for _ in range(18):
+            c.login(email, 'Incorrect123!', status=401)
+        result, headers = c.login(email, PASSWORD, status=429)
+        self.assertEqual('rate_limit_exceeded', result['error']['code'])
+        self.assertGreater(int(headers['Retry-After']), 0)
+        self.activated(c)  # a different account is not blocked by this pair
 
     def test_99_rate_limit(self):
         # Run last: exhaust the real IP auth bucket without guessing credentials.

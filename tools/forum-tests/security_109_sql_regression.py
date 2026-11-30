@@ -10,7 +10,8 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[2]
 migrations = sorted((root / 'migrations/sqlite').glob('*.sql'))
-assert len(migrations) >= 75 and migrations[-1].name.startswith('0078_')
+assert len(migrations) >= 75 and any(p.name == '0078_engine_ai_automation_ga.sql' for p in migrations)
+assert any(p.name == '0060_engine_migration_redirect_evidence.sql' for p in migrations)
 connection = sqlite3.connect(':memory:')
 connection.execute('PRAGMA foreign_keys=ON')
 
@@ -54,7 +55,7 @@ assert connection.execute(sql, (step, user, step)).rowcount == 1
 assert connection.execute(sql, (step, user, step)).rowcount == 0
 assert connection.execute(sql, (step-1, user, step-1)).rowcount == 0
 assert connection.execute(sql, (step+1, user, step+1)).rowcount == 1
-print('PASS 77 real SQLite migrations, forum users/discussions and opaque tokens survive in-place upgrade')
+print(f'PASS {len(migrations)} real SQLite migrations, forum users/discussions and opaque tokens survive in-place upgrade')
 
 issuer = 'https://id.skif4er.ru/realms/skif4er'
 subject = 'external-id-01'

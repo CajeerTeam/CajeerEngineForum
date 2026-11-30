@@ -58,15 +58,18 @@ class S3(BaseHTTPRequestHandler):
         elif self.command=='DELETE':objects.pop(self.path,None);status=204
         elif self.path not in objects:status=404
         else:body=objects[self.path]
-        self.send_response(status);self.send_header('Content-Length',str(len(body)));self.end_headers()
+        self.send_response(status)
+        if not self.path.endswith('/unframed'):
+            self.send_header('Content-Length',str(len(body)+(4 if self.path.endswith('/truncated') and self.command=='GET' else 0)))
+        self.end_headers()
         if self.command!='HEAD':self.wfile.write(body)
     do_PUT=do_GET=do_DELETE=do_HEAD=dispatch
 
 server=ThreadingHTTPServer(('127.0.0.1',0),S3);threading.Thread(target=server.serve_forever,daemon=True).start()
 try:
     env.update(APP_ENV='testing',MEDIA_S3_ALLOW_HTTP='true',FORUM_MEDIA_S3_REPLICA='true',FORUM_MEDIA_S3_PREFIX='regression',S3_ENDPOINT=f'http://127.0.0.1:{server.server_port}',S3_BUCKET='private',S3_REGION='us-east-1',S3_ACCESS_KEY=access,S3_SECRET_KEY=secret.decode(),S3_PATH_STYLE='true')
-    result=php(r'''$c=\CajeerEngine\Forum\Service\ForumMediaService::replicaConfig();$d=$c['disk'];$k=$c['prefix'].'/probe';$data='test private bytes';$d->put($k,$data);if($d->getBounded($k,strlen($data))!==$data)throw new RuntimeException('read mismatch');try{$d->getBounded($k,2);throw new LogicException('missing size cap');}catch(RuntimeException $e){}$d->delete($k);if($d->exists($k))throw new RuntimeException('delete failed');echo 'PASS';''',env=env)
-    assert result==b'PASS' and not objects and [x[0] for x in requests]==['PUT','GET','GET','DELETE','HEAD']
+    result=php(r'''$c=\CajeerEngine\Forum\Service\ForumMediaService::replicaConfig();$d=$c['disk'];$k=$c['prefix'].'/probe';$data='test private bytes';$d->put($k,$data);if($d->getBounded($k,strlen($data))!==$data)throw new RuntimeException('read mismatch');try{$d->getBounded($k,2);throw new LogicException('missing size cap');}catch(RuntimeException $e){if(!str_contains($e->getMessage(),'exceeds byte limit'))throw $e;}$d->delete($k);if($d->exists($k))throw new RuntimeException('delete failed');try{$d->getBounded($k,100);throw new LogicException('missing 404');}catch(RuntimeException $e){if(!str_contains($e->getMessage(),'HTTP 404'))throw $e;}foreach(['unframed','truncated'] as $name){$key=$c['prefix'].'/'.$name;$d->put($key,$data);if($name==='unframed'){if($d->getBounded($key,strlen($data))!==$data)throw new RuntimeException('unframed mismatch');try{$d->getBounded($key,2);throw new LogicException('missing unframed size cap');}catch(RuntimeException $e){if(!str_contains($e->getMessage(),'exceeds byte limit'))throw $e;}}else{try{$d->getBounded($key,100);throw new LogicException('truncated body accepted');}catch(RuntimeException $e){if(!str_contains($e->getMessage(),'Incomplete S3 object')&&!str_contains($e->getMessage(),'bounded read failed'))throw $e;}}$d->delete($key);}echo 'PASS';''',env=env)
+    assert result==b'PASS' and not objects and [x[0] for x in requests]==['PUT','GET','GET','DELETE','HEAD','GET','PUT','GET','GET','DELETE','PUT','GET','DELETE']
     print('PASS real PHP S3 SigV4 PUT/GET/DELETE, checksum input, bounded download and missing object')
     with tempfile.TemporaryDirectory(prefix='forum-media-regression-') as tmp:
         path=Path(tmp)/'forum.sqlite';db=sqlite3.connect(path);db.execute('PRAGMA foreign_keys=ON')

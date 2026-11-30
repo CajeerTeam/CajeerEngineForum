@@ -12,7 +12,10 @@ import unittest
 import urllib.request
 from io import StringIO
 
+from unittest.mock import Mock, patch
+
 from run import HERE, ROOT, JUnitResult
+import run
 
 
 class HarnessTest(unittest.TestCase):
@@ -25,6 +28,27 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(result.testsRun, 1)
         self.assertEqual(len(result.skipped), 1)
         self.assertEqual(result.cases[0].find('skipped').get('message'), 'fixture')
+
+    def test_background_poll_requires_observable_result(self):
+        case = run.NetworkTests()
+        worker = Mock()
+        worker.call.side_effect = [{'failed': 0, 'processed': 0}, {'failed': 0, 'processed': 1}]
+        with patch('run.time.sleep') as sleep:
+            result = case.wait_for_background(worker, 'fixture', lambda r: r['processed'], 'test')
+        self.assertEqual(result, 1)
+        self.assertEqual(worker.call.call_count, 2)
+        sleep.assert_called_once_with(.5)
+
+    def test_background_poll_fails_on_worker_error_or_deadline(self):
+        case = run.NetworkTests()
+        worker = Mock()
+        worker.call.return_value = {'failed': 1, 'errors': [{'name': 'fixture'}]}
+        with self.assertRaisesRegex(AssertionError, 'worker errors'):
+            case.wait_for_background(worker, 'fixture', lambda _: True, 'test')
+        worker.call.return_value = {'failed': 0, 'processed': 0}
+        with patch('run.time.monotonic', side_effect=[0, 36]):
+            with self.assertRaisesRegex(AssertionError, 'not confirmed'):
+                case.wait_for_background(worker, 'fixture', lambda _: False, 'test')
 
     def test_static_router_serves_only_shipped_assets(self):
         with tempfile.TemporaryDirectory(prefix='forum-router-') as tmp:
