@@ -8,7 +8,7 @@ if (!in_array('sqlite', \PDO::getAvailableDrivers(), true) || !is_file($root.'/v
     echo "SKIP: session HTTP integration requires Composer and pdo_sqlite\n"; exit(0);
 }
 require $root.'/vendor/autoload.php';
-use CajeerEngine\Database\DatabaseManager;
+use CajeerEngine\Database\{DatabaseManager, MigrationRunner};
 use CajeerEngine\Database\Repository\{ApiTokenRepository,UserSessionRepository,AuditLogRepository,UserRepository,RoleRepository};
 use CajeerEngine\Runtime\ConfigRepository;
 use CajeerEngine\Security\{AuthService,PasswordHasher,TwoFactorTotp};
@@ -17,14 +17,11 @@ use Symfony\Component\HttpFoundation\Request;
 $cfg=new ConfigRepository($root);$cfg->set('database.default','sqlite');$cfg->set('database.connections.sqlite.database',':memory:');
 $cfg->set('security.sessions.idle_minutes',720);
 $db=new DatabaseManager($cfg);$pdo=$db->connection();
-$pdo->exec("CREATE TABLE ce_users(id TEXT PRIMARY KEY,email TEXT UNIQUE NOT NULL,name TEXT,status TEXT NOT NULL,password_hash TEXT,two_factor_enabled INTEGER NOT NULL DEFAULT 0,two_factor_secret TEXT,two_factor_recovery_codes TEXT DEFAULT '[]',last_login_at TEXT,disabled_at TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-$pdo->exec("CREATE TABLE ce_roles(id TEXT PRIMARY KEY,handle TEXT UNIQUE,name TEXT,permissions TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-$pdo->exec("CREATE TABLE ce_user_roles(user_id TEXT,role_id TEXT,PRIMARY KEY(user_id,role_id))");
-$pdo->exec("CREATE TABLE ce_api_tokens(id TEXT PRIMARY KEY,user_id TEXT REFERENCES ce_users(id),name TEXT,token_hash TEXT UNIQUE,token_prefix TEXT,scopes TEXT,last_used_at TEXT,expires_at TEXT,revoked_at TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-$pdo->exec("CREATE TABLE ce_audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,event TEXT,actor_id TEXT,context TEXT,ip_address TEXT,user_agent TEXT,created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-$pdo->exec(file_get_contents($root.'/migrations/sqlite/0063_engine_unified_sessions.sql'));
-$pdo->exec(file_get_contents($root.'/migrations/sqlite/0064_engine_oidc_global_logout.sql'));
-$pdo->exec(file_get_contents($root.'/migrations/sqlite/0065_engine_authentication_assurance.sql'));
+// Use the shipped schema: UserRepository and session lifecycle evolve together.
+$pdo->exec('PRAGMA foreign_keys=ON');
+$runner=new MigrationRunner($pdo,$root.'/migrations');
+$runner->run('sqlite');
+if (!$runner->verifyApplied('sqlite')['ok']) throw new RuntimeException('Incomplete unified sessions test schema');
 $roles=new RoleRepository($db);$roles->upsert('viewer','Viewer',['content:read']);
 $pw=new PasswordHasher($cfg);$users=new UserRepository($db,$roles,$pw);
 $userId=$users->create('session@example.test','Session Tester',$pw->hash('SecurePassword123!'),['viewer']);
@@ -60,7 +57,7 @@ $forumIdentity=new \CajeerEngine\Forum\Service\IdentityService($db,$users,$token
 $check($forumIdentity->sessions($ia)===$items, 'Forum IdentityService reads exactly the shared core session registry');
 $bearer=$ia; $bearer['cookie']=false;
 try { $forumIdentity->sessions($bearer); throw new \RuntimeException('Bearer bypassed cookie-only sessions'); }
-catch (\RuntimeException $e) { if ($e->getMessage()==='Bearer bypassed cookie-only sessions') throw $e; }
+catch (\RuntimeException $e) { if ($e->getMessage()!=='An authenticated browser session is required.') throw $e; }
 $check(true,'Forum session listing refuses bearer-only tokens');
 $check(!$forumIdentity->revokeSession($ia,$tokens->findValidPlainToken($c['access_token'])['id']), 'Forum cannot revoke another user browser session');
 

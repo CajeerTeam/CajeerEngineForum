@@ -73,8 +73,17 @@ def main():
             assert len(posts)==len(expected)+1 and len({p['id'] for p in posts})==len(posts)
             assert {p['id']: p['body'] for p in posts[1:]} == expected
         # Immediately revoke visibility after reads; both public routes and search must respect ACL.
-        acl = c.call('GET', f'/forum/boards/{board}/permissions', token=token)
-        c.call('PUT', f'/forum/boards/{board}/permissions', body={'visibility':'private','rules':[],'revision':acl['revision']}, token=token)
+        acl_path = f'/forum/boards/{board}/permissions'
+        acl = c.call('GET', acl_path, token=token)
+        private_acl = {'visibility':'private','rules':[],'revision':acl['revision']}
+        # Ordinary concurrent publications use a bearer token. A privilege change
+        # must instead use a fresh, session-bound browser assurance and CSRF proof.
+        denied = c.call('PUT', acl_path, 403, body=private_acl, token=token)
+        assert denied['code'] == 'step_up_required', 'Bearer ACL mutation must require step-up'
+        assert c.call('GET', acl_path, token=token)['revision'] == acl['revision'], 'Denied mutation changed ACL'
+        admin = c.assured_login(ADMIN, ADMIN_PASSWORD)
+        c.call('PUT', acl_path, body=private_acl, token=admin)
+        assert c.call('GET', acl_path, token=admin)['visibility'] == 'private'
         for t in threads:
             c.call('GET', f'/forum/threads/{t}', 404)
         assert not c.call('GET', '/forum/search?q=loadmarker')
