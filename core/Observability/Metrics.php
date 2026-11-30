@@ -13,6 +13,8 @@ final class Metrics
     private static array $pending=[];
     private static bool $shutdownRegistered=false;
     private static ?int $pid=null;
+    private const LOCK_BUDGET_NS=50_000_000;
+    private const CLI_SHUTDOWN_BUDGET_NS=1_000_000_000;
     public function __construct(private readonly string $root) {}
     public function observe(string $kind,string $operation,string $outcome,float $seconds): void
     {
@@ -22,7 +24,7 @@ final class Metrics
     public function buffered(string $kind,string $operation,string $outcome,float $seconds): void
     {
         self::checkProcess();
-        if(!self::$shutdownRegistered){register_shutdown_function(static function(){self::flushAll();});self::$shutdownRegistered=true;}
+        if(!self::$shutdownRegistered){register_shutdown_function(static function(){self::flushOnShutdown();});self::$shutdownRegistered=true;}
         [$key,$row]=$this->sample($kind,$operation,$outcome,$seconds);
         self::$pending[$this->root][$key]=self::combine(self::$pending[$this->root][$key]??null,$row);
         // The label space is allowlisted and each histogram retains at most 12 slots.
@@ -34,9 +36,29 @@ final class Metrics
     }
     public function flush(): void
     {
-        self::checkProcess();$rows=self::$pending[$this->root]??[];unset(self::$pending[$this->root]);if($rows)$this->persist($rows);
+        $this->flushUntil(hrtime(true)+self::LOCK_BUDGET_NS);
+    }
+    private function flushUntil(int $deadline): void
+    {
+        self::checkProcess();$rows=self::$pending[$this->root]??[];unset(self::$pending[$this->root]);
+        if(!$rows)return;
+        // Retry only shards that never acquired their lock. A published shard
+        // must never be replayed, even if a different shard was contended.
+        foreach($this->persist($rows,$deadline) as $key=>$row){
+            self::$pending[$this->root][$key]=self::combine(self::$pending[$this->root][$key]??null,$row);
+        }
     }
     public static function flushAll(): void{self::checkProcess();foreach(array_keys(self::$pending) as $root)(new self($root))->flush();}
+    private static function flushOnShutdown(): void
+    {
+        self::checkProcess();
+        // CLI workers can drain a final batch with a longer, still bounded wait.
+        // Web requests retain the existing short shared contention budget.
+        $deadline=hrtime(true)+(PHP_SAPI==='cli'?self::CLI_SHUTDOWN_BUDGET_NS:self::LOCK_BUDGET_NS);
+        foreach(array_keys(self::$pending) as $root)(new self($root))->flushUntil($deadline);
+        if(self::$pending)error_log('CajeerEngine: metrics contention at shutdown; pending samples dropped');
+        self::$pending=[];
+    }
     private function sample(string $kind,string $operation,string $outcome,float $seconds): array
     {
         if(!in_array($kind,self::KINDS,true))throw new \InvalidArgumentException('Unknown metric kind');
@@ -53,20 +75,22 @@ final class Metrics
         foreach($recent as $k=>$v)if($k<$slot-11||$k>$slot)unset($recent[$k]);
         $a['recent']=$recent;return $a;
     }
-    private function persist(array $rows): void
+    /** Return only samples deferred by lock contention, never committed samples. */
+    private function persist(array $rows,int $deadline): array
     {
-        if(!is_dir($this->root.'/storage'))return;
+        if(!is_dir($this->root.'/storage'))return [];
         $groups=[];foreach($rows as $key=>$row)$groups[hexdec(substr(hash('sha256',$key),0,1))][$key]=$row;
         // One contention budget for the entire flush, not one per shard.
-        $deadline=hrtime(true)+50_000_000;
+        $deferred=[];
         foreach($groups as $shard=>$updates)try {
             $dir=$this->root.'/storage/logs/observability'; OperationFiles::dir($dir,0770);
             $path=$dir.'/metrics-'.$shard.'.json'; $lock=fopen($path.'.lock','c+');
             if(!$lock)throw new \RuntimeException('Metrics lock unavailable');
             try {
                 // A stalled metrics writer must not stall publication or HTTP responses.
-                while(!flock($lock,LOCK_EX|LOCK_NB)){
-                    if(hrtime(true)>=$deadline)throw new \RuntimeException('Metrics lock busy');
+                while(!flock($lock,LOCK_EX|LOCK_NB,$wouldBlock)){
+                    if(!$wouldBlock)throw new \RuntimeException('Metrics lock failed');
+                    if(hrtime(true)>=$deadline){$deferred+=$updates;continue 2;}
                     usleep(2000);
                 }
                 $file=new JsonFile($path);$data=$file->readObject();
@@ -74,6 +98,7 @@ final class Metrics
                 $this->writeSample($path,$data);
             }finally{fclose($lock);}
         }catch(\Throwable){error_log('CajeerEngine: metrics write failed');}
+        return $deferred;
     }
     /** Telemetry is best effort, not a recovery ledger. Atomic visibility is
      * required; fsync for every HTTP request is not. Never partially rewrite a shard. */

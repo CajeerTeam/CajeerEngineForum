@@ -27,6 +27,44 @@ try{
     putenv('APP_ENV=testing');putenv('CONTENT_STORAGE=file');putenv('CMS_STORAGE=file');putenv('MEDIA_STORAGE=file');putenv('SEARCH_DRIVER=file');putenv('QUEUE_DRIVER=file');putenv('SCHEDULER_DRIVER=file');putenv('STORAGE_DRIVER=local');putenv('CACHE_DRIVER=file');putenv('DB_DRIVER=pgsql');putenv('DB_PORT=1');putenv('DB_CONNECT_TIMEOUT=1');putenv('OBSERVABILITY_METRICS_TOKEN');putenv('OBSERVABILITY_LOG_MAX_BYTES=65536');putenv('OBSERVABILITY_OTLP_ENDPOINT');putenv('OBSERVABILITY_OTLP_TOKEN');
     $m=new Metrics($root);$m->observe('http','api.v1.health','2xx',0.02);$m->observe('http','api.v1.health','2xx',0.2);$row=$m->snapshot()['http|api.v1.health|2xx'];check($row['count']===2&&abs($row['sum']-0.22)<1e-8&&$row['buckets'][0]===0&&$row['buckets'][2]===1&&end($row['buckets'])===2,'histogram count, sum and cumulative buckets');
     $pids=[];for($i=0;$i<6;$i++){$pid=pcntl_fork();if($pid===0){for($j=0;$j<40;$j++)$m->observe('http','api.v1.health','2xx',0.01);exit(0);}if($pid<0)throw new RuntimeException('fork failed');$pids[]=$pid;}foreach($pids as $pid){pcntl_waitpid($pid,$status);if(!pcntl_wifexited($status)||pcntl_wexitstatus($status)!==0)throw new RuntimeException('Child failure');}check($m->snapshot()['http|api.v1.health|2xx']['count']===242,'six concurrent PHP writers without lost counters');
+    // Force the exact contention failure rather than relying on scheduler timing.
+    $contendedRoot=$root.'/contention';mkdir($contendedRoot.'/storage/logs/observability',0700,true);
+    $probe=new Metrics($contendedRoot);$key='http|api.v1.health|2xx';$other='database|query|success';
+    $shard=static fn(string $k):int=>hexdec(substr(hash('sha256',$k),0,1));
+    check($shard($key)!==$shard($other),'contention fixture uses distinct metric shards');
+    $path=$contendedRoot.'/storage/logs/observability/metrics-'.$shard($key).'.json';
+    $lock=fopen($path.'.lock','c+');if(!$lock||!flock($lock,LOCK_EX))throw new RuntimeException('Cannot hold test metric lock');
+    try{
+        $probe->buffered('http','api.v1.health','2xx',0.01);
+        $probe->buffered('database','query','success',0.02);
+        $started=hrtime(true);$probe->flush();
+        check(hrtime(true)-$started<1_000_000_000&&!is_file($path),'contended flush remains bounded and does not publish without lock');
+        $otherPath=$contendedRoot.'/storage/logs/observability/metrics-'.$shard($other).'.json';
+        check((new JsonFile($otherPath))->readObject()[$other]['count']===1,'uncontended shard published during partial flush');
+        $probe->observe('http','api.v1.health','2xx',0.02);
+        check(!is_file($path),'subsequent contended observation stays deferred');
+    }finally{fclose($lock);}
+    $rows=$probe->snapshot();
+    check($rows[$key]['count']===2&&abs($rows[$key]['sum']-0.03)<1e-8&&end($rows[$key]['buckets'])===2,'deferred samples merge without losing counts or buckets');
+    check($rows[$other]['count']===1&&$probe->snapshot()[$key]['count']===2,'partial flush retry never duplicates published shards');
+    // Child exit must not replay the parent's pending samples inherited by fork.
+    $probe->buffered('http','api.v1.health','2xx',0.03);
+    $pid=pcntl_fork();if($pid<0)throw new RuntimeException('fork failed');
+    if($pid===0){$probe->buffered('http','api.v1.health','2xx',0.04);exit(0);}
+    pcntl_waitpid($pid,$status);check(pcntl_wifexited($status)&&pcntl_wexitstatus($status)===0,'child drains buffered telemetry at exit');
+    $rows=$probe->snapshot();check($rows[$key]['count']===4&&abs($rows[$key]['sum']-0.1)<1e-8,'fork isolation preserves each parent and child sample exactly once');
+    // A worker exiting immediately after a contended observation gets a bounded
+    // final drain opportunity; coordinate the release rather than sleeping blindly.
+    $lock=fopen($path.'.lock','c+');if(!$lock||!flock($lock,LOCK_EX))throw new RuntimeException('Cannot hold shutdown test lock');
+    $pair=stream_socket_pair(STREAM_PF_UNIX,STREAM_SOCK_STREAM,STREAM_IPPROTO_IP);
+    if($pair===false){fclose($lock);throw new RuntimeException('Cannot create worker control socket');}
+    $pid=pcntl_fork();if($pid<0){fclose($lock);fclose($pair[0]);fclose($pair[1]);throw new RuntimeException('fork failed');}
+    if($pid===0){fclose($lock);fclose($pair[0]);$probe->observe('http','api.v1.health','2xx',0.05);fwrite($pair[1],"1");fclose($pair[1]);exit(0);}
+    fclose($pair[1]);stream_set_timeout($pair[0],3);
+    try{$signal=fread($pair[0],1);}finally{fclose($pair[0]);fclose($lock);}
+    pcntl_waitpid($pid,$status);
+    check($signal==='1'&&pcntl_wifexited($status)&&pcntl_wexitstatus($status)===0,'contended worker exits after bounded final drain');
+    $rows=$probe->snapshot();check($rows[$key]['count']===5&&abs($rows[$key]['sum']-0.15)<1e-8,'final drain persists the deferred worker sample exactly once');
     for($i=0;$i<100;$i++)$m->observe('http','/preview/secret-'.$i,'4xx',0.001);check(isset($m->snapshot()['http|other|4xx'])&&count($m->snapshot())===2,'untrusted route labels collapse into bounded other');
     $trace=TraceContext::start('00-0123456789abcdef0123456789abcdef-0123456789abcdef-01');check($trace->traceId==='0123456789abcdef0123456789abcdef'&&$trace->parentId==='0123456789abcdef'&&$trace->spanId!==$trace->parentId,'W3C parent correlation');$invalid=TraceContext::start('00-'.str_repeat('0',32).'-'.str_repeat('0',16).'-00');check($invalid->parentId===null&&$invalid->traceId!==str_repeat('0',32),'invalid trace context replaced');
     $logger=new RuntimeLogger($root);$logger->info('HTTP request handled',$trace->fields()+['request_id'=>'req-1','route'=>'api.v1.health','password'=>'supersecret','path'=>'/preview/private-token','message'=>'private SQL']);$log=file_get_contents($root.'/storage/logs/runtime.jsonl');check(str_contains($log,'req-1')&&str_contains($log,$trace->traceId)&&!str_contains($log,'supersecret')&&!str_contains($log,'private-token')&&!str_contains($log,'private SQL'),'structured log correlation and sensitive context removal');
