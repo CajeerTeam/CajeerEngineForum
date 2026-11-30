@@ -88,7 +88,20 @@ class OperationsTests(unittest.TestCase):
         self.assertTrue(deep['ok'], deep)
         self.assertIn('deep_integrity', deep['checks'])
         self.assertEqual(set(result['checks']),{'containers','runtime','https','offsite_backup'})
-        self.assertEqual(sum('/opt/ce-container/runtime.php' in cmd for cmd in self.commands),8)
+        # Each qualification must verify the image/volume identity of all PHP
+        # services, plus FPM readiness and both background loop watchdogs.
+        expected_runtime = [
+            ('app', 'identity'), ('worker', 'identity'), ('scheduler', 'identity'),
+            ('app', 'ready'), ('worker', 'loop-health'), ('scheduler', 'loop-health'),
+        ]
+        runtime_calls = []
+        for cmd in self.commands:
+            if '/opt/ce-container/runtime.php' in cmd:
+                index = cmd.index('/opt/ce-container/runtime.php')
+                self.assertEqual(cmd[index-4:index-2], ['exec', '-T'])
+                self.assertEqual(cmd[index-1], 'php')
+                runtime_calls.append((cmd[index-2], cmd[index+1]))
+        self.assertEqual(runtime_calls, expected_runtime * 2)
         # Real SSL hostname validation cannot be skipped by a successful local TCP connection.
         other=self.root/'other.env';other.write_text(self.site.read_text().replace('forum.test','different.test'))
         failed=Operations('production-test',other,self.cert,runner=self.run_command).run()
