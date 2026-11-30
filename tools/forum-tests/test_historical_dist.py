@@ -139,6 +139,84 @@ class HistoricalDist(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'sidecar mismatch'): self.fetch()
         self.assertFalse(self.output.exists())
 
+    def test_preflight_reports_all_missing_inputs(self):
+        self.git('tag', '-d', 'v'+VERSION)
+        self.key.write_text('')
+        real_command = historical.command
+        def command(root, *args):
+            if args[0] == 'git': return real_command(root, *args)
+            if args[0] == 'gh': raise subprocess.CalledProcessError(1, args)
+            self.fail('No verifier or download should run during failed preflight')
+        with patch.object(historical, 'command', command):
+            with self.assertRaises(ValueError) as error:
+                historical.fetch(self.repo, self.output, self.key, VERSION)
+        message = str(error.exception)
+        for expected in ('Missing or non-ancestor historical tag', 'FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64', 'Published historical release v'+VERSION+' unavailable'):
+            self.assertIn(expected, message)
+        self.assertFalse(self.output.exists())
+
+    def test_offline_backup_does_not_require_tag_or_contact_github(self):
+        self.git('tag', '-d', 'v'+VERSION)
+        before = {p.name: p.read_bytes() for p in self.assets_dir.iterdir()}
+        real_command = historical.command
+        def command(root, *args):
+            if args[0] == 'git': return real_command(root, *args)
+            if args[0] == 'php':
+                return json.dumps({'edition':'forum','edition_version': VERSION,'upstream_version':'2.1.0','sha256':historical.digest(self.package)})
+            self.fail('Offline verification must not contact GitHub')
+        with patch.object(historical, 'command', command):
+            receipt = historical.verify_backup(self.repo, self.assets_dir, self.key, VERSION, self.commit)
+            self.assertEqual(receipt, {'version':VERSION,'commit':self.commit,'sha256':historical.digest(self.package),'scope':'offline-backup-only','published':False,'runtime_verified':False})
+            self.assertEqual(before, {p.name: p.read_bytes() for p in self.assets_dir.iterdir()})
+            self.assertEqual(self.git('tag'), '')
+            # Actual archive bytes and the original checksum must agree.
+            self.write_zip(dict(META, channel='rc'))
+            with self.assertRaisesRegex(ValueError, 'metadata differs'):
+                historical.verify_backup(self.repo, self.assets_dir, self.key, VERSION, self.commit)
+            self.write_zip(META)
+            self.package.write_bytes(b'changed bytes')
+            with self.assertRaisesRegex(ValueError, 'sidecar mismatch'):
+                historical.verify_backup(self.repo, self.assets_dir, self.key, VERSION, self.commit)
+
+    def test_offline_backup_rejects_wrong_commit_and_key(self):
+        with self.assertRaisesRegex(ValueError, 'Expected full historical commit SHA'):
+            historical.verify_backup(self.repo, self.assets_dir, self.key, VERSION, self.commit[:7])
+        with self.assertRaisesRegex(ValueError, 'Historical tag identity mismatch'):
+            historical.verify_backup(self.repo, self.assets_dir, self.key, VERSION, self.git('rev-parse', 'HEAD'))
+        self.key.write_text('not a valid key!')
+        with self.assertRaisesRegex(ValueError, 'Invalid publisher key'):
+            historical.verify_backup(self.repo, self.assets_dir, self.key, VERSION, self.commit)
+        self.key.write_text(base64.b64encode(b'a'*32).decode())
+        (self.assets_dir/'extra').write_text('unexpected')
+        with self.assertRaisesRegex(ValueError, 'exactly dist'):
+            historical.verify_backup(self.repo, self.assets_dir, self.key, VERSION, self.commit)
+
+    def test_offline_backup_rejects_conflicting_tag(self):
+        # Two ancestors with the same version metadata are not interchangeable.
+        self.git('checkout', '--detach', self.commit)
+        (self.repo/'extra').write_text('second historical tree')
+        self.git('add','extra'); self.git('commit','-qm','other historical commit')
+        other = self.git('rev-parse','HEAD')
+        (self.repo/'release.json').write_text(json.dumps(dict(META, edition_version='1.6.0')))
+        self.git('commit','-qam','later candidate')
+        with self.assertRaisesRegex(ValueError, 'Existing historical tag differs'):
+            historical.verify_backup(self.repo, self.assets_dir, self.key, VERSION, other)
+
+    def test_offline_backup_uses_real_signature_verifier(self):
+        # A valid signature alone cannot admit a ZIP lacking the required inventory.
+        self.key.unlink(); secret = self.work/'secret'
+        php = r"""require $argv[1].'/core/Console/NativeCli.php';
+        \CajeerEngine\Update\ReleaseSignature::generate($argv[2],$argv[3]);
+        \CajeerEngine\Update\ReleaseSignature::sign($argv[4],$argv[2]);"""
+        with zipfile.ZipFile(self.package,'w') as archive:
+            archive.writestr('cajeerengine/release-manifest.json',json.dumps({'edition':'forum','version':VERSION,'mode':'dist','upstream_version':'2.1.0'}))
+        subprocess.run(['php','-r',php,str(ROOT),str(secret),str(self.key),str(self.package)],check=True)
+        (self.assets_dir/(NAME+'.sha256')).write_text(historical.digest(self.package)+'  '+NAME+'\n')
+        before = {p.name: p.read_bytes() for p in self.assets_dir.iterdir()}
+        with self.assertRaises(subprocess.CalledProcessError):
+            historical.verify_backup(self.repo,self.assets_dir,self.key,VERSION,self.commit)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.assets_dir.iterdir()})
+
     def test_real_deploy_verifier_signed_authorization(self):
         # Minimal signed ZIP deliberately lacks the full dist inventory.  Correct
         # authorization must get as far as the inventory check; all others must

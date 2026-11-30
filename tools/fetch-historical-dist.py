@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch an existing published Forum distribution; never build or sign a baseline."""
+"""Fetch a published Forum dist or verify an original offline backup; never sign a baseline."""
 import argparse
 import base64
 import hashlib
@@ -32,13 +32,21 @@ def historic_identity(root, version):
         command(root, 'git', 'merge-base', '--is-ancestor', commit, 'HEAD')
     except subprocess.CalledProcessError as exc:
         raise ValueError('Missing or non-ancestor historical tag ' + ref + '; restore the authentic release, never retag current code') from exc
-    require(re.fullmatch('[a-f0-9]{40}', commit), 'Invalid tag commit')
+    return commit, commit_identity(root, version, commit)
+
+
+def commit_identity(root, version, commit):
+    require(re.fullmatch(r'\d+\.\d+\.\d+', version) is not None, 'Invalid historical version')
+    require(re.fullmatch('[a-f0-9]{40}', commit) is not None, 'Expected full historical commit SHA')
+    require(command(root, 'git', 'rev-parse', '--verify', commit + '^{commit}') == commit, 'Historical commit identity mismatch')
+    command(root, 'git', 'merge-base', '--is-ancestor', commit, 'HEAD')
     metadata = json.loads(command(root, 'git', 'show', commit + ':release.json'))
     upstream = command(root, 'git', 'show', commit + ':VERSION')
     require(metadata.get('edition') == 'forum' and metadata.get('edition_version') == version
             and metadata.get('version') == metadata.get('upstream_version') == upstream
             and metadata.get('channel') == 'stable', 'Historical tag identity mismatch')
-    return commit, metadata
+    require(command(root, 'git', 'rev-parse', 'HEAD') != commit, 'Historical commit must precede HEAD')
+    return metadata
 
 
 def digest(path):
@@ -62,7 +70,7 @@ def release_assets(release, version, commit):
                     'Invalid or duplicate historical asset')
             assets[asset['name']] = {k: asset.get(k) for k in ('id', 'name', 'state', 'size', 'digest')}
     require(set(assets) == expected, 'Historical release lacks its exact dist, signature or SHA256 sidecar')
-    require(re.fullmatch('[a-f0-9]{40}', commit), 'Invalid historical commit')
+    require(commit is None or re.fullmatch('[a-f0-9]{40}', commit), 'Invalid historical commit')
     return assets
 
 
@@ -92,18 +100,77 @@ def verify_local(root, directory, key, version, metadata, assets):
     return sha
 
 
-def fetch(root, directory, key, version):
-    commit, metadata = historic_identity(root, version)
+def validate_key(key):
     require(key.is_file() and not key.is_symlink() and key.stat().st_size <= 4096,
-            'Independent trusted publisher key required')
-    require(len(base64.b64decode(key.read_text().strip(), validate=True)) == 32, 'Invalid publisher key')
+            'Independent trusted publisher key required (FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64)')
+    try:
+        raw = base64.b64decode(key.read_text().strip(), validate=True)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError('Invalid publisher key (expected base64 Ed25519 public key)') from exc
+    require(len(raw) == 32, 'Invalid or missing publisher key (FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64)')
+
+
+def preflight(root, key, version):
+    """Report independently missing inputs together, before attempting any download."""
+    require(re.fullmatch(r'\d+\.\d+\.\d+', version) is not None, 'Invalid historical version')
+    errors = []
+    commit = metadata = release = assets = None
+    try:
+        commit, metadata = historic_identity(root, version)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        errors.append(str(exc))
+    try:
+        validate_key(key)
+    except (ValueError, OSError) as exc:
+        errors.append(str(exc))
     try:
         release = json.loads(command(root, 'gh', 'api', f'repos/{REPO}/releases/tags/v{version}'))
-        remote_commit = json.loads(command(root, 'gh', 'api', f'repos/{REPO}/commits/v{version}'))['sha']
-    except subprocess.CalledProcessError as exc:
-        raise ValueError('Published historical release v' + version + ' unavailable; restore its original signed assets') from exc
-    require(remote_commit == commit, 'Remote and checked-out historical tag differ')
-    assets = release_assets(release, version, commit)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        errors.append('Published historical release v' + version + ' unavailable; check GitHub access and restore original signed assets')
+    if release is not None:
+        try:
+            # Validate the asset inventory even if local history is missing.
+            assets = release_assets(release, version, commit)
+        except (ValueError, KeyError, TypeError) as exc:
+            errors.append(str(exc))
+    if commit is not None and release is not None:
+        try:
+            remote_commit = json.loads(command(root, 'gh', 'api', f'repos/{REPO}/commits/v{version}'))['sha']
+            require(remote_commit == commit, 'Remote and checked-out historical tag differ')
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+            errors.append(str(exc))
+    require(not errors, '; '.join(errors))
+    return commit, metadata, release, assets
+
+
+def verify_backup(root, directory, key, version, commit):
+    """Read-only validation of original bytes before restoring a missing tag/release.
+
+    The operator supplies a separately authenticated historical commit and key.
+    A successful result is not proof of previous publication or runtime acceptance.
+    """
+    metadata = commit_identity(root, version, commit)
+    # A missing ref is expected during restoration. An existing conflicting ref
+    # must not be silently treated as the intended history.
+    tag = subprocess.run(['git', 'show-ref', '--verify', '--quiet', 'refs/tags/v' + version], cwd=root, timeout=30)
+    require(tag.returncode in (0, 1), 'Cannot inspect local historical tag')
+    if tag.returncode == 0:
+        require(historic_identity(root, version)[0] == commit, 'Existing historical tag differs from approved commit')
+    validate_key(key)
+    require(directory.is_dir() and not directory.is_symlink(), 'Original backup directory required')
+    name = f'cajeerengine-{version}-dist.zip'
+    expected = {name, name + '.sig', name + '.sha256'}
+    require(set(p.name for p in directory.iterdir()) == expected, 'Original backup must contain exactly dist, signature and SHA256 sidecar')
+    # The local inventory is not GitHub evidence: only the independently trusted
+    # signature, signed authorization, SHA256 sidecar and commit metadata admit it.
+    assets = {n: {'size': (directory/n).stat().st_size, 'digest': 'sha256:' + digest(directory/n)} for n in expected}
+    sha = verify_local(root, directory, key, version, metadata, assets)
+    return {'version': version, 'commit': commit, 'sha256': sha, 'scope': 'offline-backup-only',
+            'published': False, 'runtime_verified': False}
+
+
+def fetch(root, directory, key, version):
+    commit, metadata, release, assets = preflight(root, key, version)
     # A failed download or verification must not leave a usable baseline directory.
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
@@ -129,9 +196,13 @@ def main():
     parser.add_argument('--version', required=True)
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--trusted-key', type=Path, required=True)
+    parser.add_argument('--verify-backup-commit', metavar='SHA', help='Read-only offline validation against a separately authenticated full commit SHA; does not publish or certify runtime')
     args = parser.parse_args()
     try:
-        result = fetch(ROOT, args.directory.absolute(), args.trusted_key.absolute(), args.version)
+        if args.verify_backup_commit:
+            result = verify_backup(ROOT, args.directory.absolute(), args.trusted_key.absolute(), args.version, args.verify_backup_commit)
+        else:
+            result = fetch(ROOT, args.directory.absolute(), args.trusted_key.absolute(), args.version)
         print(json.dumps(result, sort_keys=True))
     except (ValueError, KeyError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
         print('Historical baseline rejected: ' + str(exc), file=sys.stderr)
