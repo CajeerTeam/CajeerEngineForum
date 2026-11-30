@@ -257,6 +257,7 @@ jobs:
       - name: Mandatory autonomous update evidence and SLO rejection tests
         run: python tools/forum-tests/test_autonomous_qualification.py
       - run: python tools/forum-tests/test_historical_dist.py
+      - run: python tools/forum-tests/test_recovery_baseline.py
       - run: python tools/forum-tests/observability_sql_regression.py
       - run: php tools/forum-installer-regression.php
       - name: Network API and security regression (SQLite)

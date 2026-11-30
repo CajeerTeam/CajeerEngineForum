@@ -1,0 +1,160 @@
+name: Qualify a new recovery transition (not release certification)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type qualify-new-1.5.12 to test a new recovery candidate, not historical 1.5.11'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forum-recovery-transition
+  cancel-in-progress: false
+
+jobs:
+  recovery-transition:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, sodium, zip, dom, xml, curl, openssl, gd
+          tools: composer:v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require explicit operator intent and unused version
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$CONFIRMATION" = qualify-new-1.5.12
+          # An API error is not proof of absence. Check both fully paginated inventories.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if printf '%s\n%s\n' "$tags" "$releases" | grep -Ex '(v)?1\.5\.12'; then
+            echo 'Recovery version already exists; choose an independently reviewed new version' >&2; exit 1
+          fi
+      - name: Prepare isolated recovery and exact target sources
+        run: |
+          set -euo pipefail
+          python3 tools/prepare-recovery-baseline.py --directory "$RUNNER_TEMP/forum-recovery-transition"
+      - name: Build, audit and sign with disposable qualification trust only
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/forum-recovery-transition"
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct 51f64a812b665b98c657b4bf667b4fcb8d6b45fb)"
+          key="$RUNNER_TEMP/recovery-transition.secret"
+          pub="$work/qualification.pub"
+          trap 'rm -f -- "$key"' EXIT
+          cd "$work/target"
+          composer install --no-dev --prefer-dist --no-interaction --no-progress --optimize-autoloader
+          php bin/cajeer release:keygen --secret-key="$key" --public-key="$pub"
+          for kind in baseline target; do
+            cd "$work/$kind"
+            if [ "$kind" = baseline ]; then version=1.5.12; else version=1.6.0; fi
+            dir="$work/$kind-dist"
+            mkdir -p "$dir"
+            composer validate --strict
+            composer install --no-dev --prefer-dist --no-interaction --no-progress --optimize-autoloader
+            composer check-platform-reqs --no-dev
+            composer audit --locked --no-dev --format=json --abandoned=fail > "$dir/dependency-audit.json"
+            node admin/scripts/publish-admin-assets.mjs --check
+            php bin/cajeer admin:assets --check
+            php tools/build-release.php --all --target-dir="$dir" --json > "$dir/build-report.json"
+            for mode in source dist; do
+              php bin/cajeer release:sign --package="$dir/cajeerengine-$version-$mode.zip" --secret-key="$key"
+            done
+            php tools/verify-signed-release.php "$dir" "$pub"
+            artifact="$dir/cajeerengine-$version-dist.zip"
+            sha=$(sha256sum "$artifact" | cut -d' ' -f1)
+            sh deploy/container/prepare.sh "$artifact" "$pub" "$sha" "$version"
+            printf 'CE_RELEASE_VERSION=%s\nCE_RELEASE_SHA256=%s\n' "$version" "$sha" > "$work/$kind.env"
+          done
+          secret_dir="$RUNNER_TEMP/forum-recovery-transition-secrets"
+          mkdir -m 700 "$secret_dir"
+          for name in postgres-password db-password redis-password; do openssl rand -hex 32 > "$secret_dir/$name"; done
+          printf 'Aa9%s\n' "$(openssl rand -hex 24)" > "$secret_dir/admin-password"
+          openssl rand -base64 32 > "$secret_dir/backup-key"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=forum.test -addext subjectAltName=DNS:forum.test -keyout "$secret_dir/tls.key" -out "$secret_dir/tls.crt"
+          for kind in baseline target; do
+            cat >> "$work/$kind.env" <<ENV
+          CE_DOMAIN=forum.test
+          CE_ADMIN_EMAIL=container-admin@example.invalid
+          CE_NAMESPACE=recovery-transition-ci
+          CE_SECRETS_DIR=$secret_dir
+          CE_HTTPS_PORT=18443
+          CE_BIND_ADDRESS=127.0.0.1
+          CE_QUEUE_DRIVER=pgsql
+          CE_UPDATE_AUTO_CHECK_ENABLED=false
+          CE_RATE_LIMIT_GLOBAL=10000
+          CE_RATE_LIMIT_FORUM_SEARCH=10000
+          ENV
+            docker compose --project-name forum-recovery-transition --env-file "$work/$kind.env" -f "$work/$kind/deploy/container/compose.yaml" config --quiet
+          done
+          docker compose --project-name forum-recovery-transition --env-file "$work/baseline.env" -f "$work/baseline/deploy/container/compose.yaml" build app gateway
+      - name: Physical install, signed update and explicit rollback of the new transition
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/forum-recovery-transition"
+          secret_dir="$RUNNER_TEMP/forum-recovery-transition-secrets"
+          cd "$work/target"
+          dc() { docker compose --project-name forum-recovery-transition --env-file "$work/baseline.env" -f deploy/container/compose.yaml "$@"; }
+          op() { python3 deploy/container/update.py "$@" --project forum-recovery-transition --old-env "$work/baseline.env" --new-env "$work/target.env" --state-dir "$work/update-state" --ca "$secret_dir/tls.crt"; }
+          smoke() { python3 deploy/container/smoke.py --domain forum.test --port 18443 --ca "$secret_dir/tls.crt" --email container-admin@example.invalid --password-file "$secret_dir/admin-password" --state "$work/smoke.json" "$@"; }
+          dc up -d gateway
+          smoke --version 1.5.12
+          op apply --dry-run
+          smoke --version 1.5.12 --verify-only
+          op apply
+          smoke --version 1.6.0 --verify-only
+          op status
+          op rollback --yes
+          smoke --version 1.5.12 --verify-only
+          op status
+          python3 - "$work" <<'PYTHON'
+          import hashlib, json, sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); receipt=json.loads((root/'recovery-source.json').read_text())
+          for kind, version in (('baseline','1.5.12'),('target','1.6.0')):
+              with (root/f'{kind}-dist'/f'cajeerengine-{version}-dist.zip').open('rb') as f:
+                  receipt[kind+'_dist_sha256']=hashlib.file_digest(f,'sha256').hexdigest()
+          journal=json.loads((root/'update-state/update.json').read_text())
+          if journal.get('state') != 'rolled_back': raise RuntimeError('Rollback journal is not terminal')
+          receipt.update(clean_install=True, signed_update=True, explicit_rollback=True, persistent_data=True, disposable_trust=True)
+          (root/'recovery-transition-result.json').write_text(json.dumps(receipt,indent=2)+'\n')
+          PYTHON
+      - name: Upload qualification-only evidence, never publishable release files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forum-recovery-transition-qualification-only
+          path: |
+            ${{ runner.temp }}/forum-recovery-transition/recovery-source.json
+            ${{ runner.temp }}/forum-recovery-transition/recovery-transition-result.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove disposable containers, volumes and credentials
+        if: always()
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/forum-recovery-transition"
+          trap 'rm -f -- "$RUNNER_TEMP/recovery-transition.secret"; rm -rf -- "$RUNNER_TEMP/forum-recovery-transition-secrets"' EXIT
+          if [[ -f "$work/baseline.env" && -d "$RUNNER_TEMP/forum-recovery-transition-secrets" ]]; then
+            docker compose --project-name forum-recovery-transition --env-file "$work/baseline.env" -f "$work/target/deploy/container/compose.yaml" down -v --remove-orphans
+          fi
