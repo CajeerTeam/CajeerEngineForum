@@ -132,7 +132,7 @@ jobs:
       - run: php tools/forum-platform-workflows-unit.php
       - run: php tools/forum-unified-queue-regression.php
       - run: php tools/runtime-queue-resilience-regression.php
-      - run: php tools/database-transaction-recovery-regression.php
+      - run: php tools/database-transaction-recovery-regression.php --require-sqlite
       - run: php tools/queue-regression.php
       - run: python tools/forum-tests/platform_workflows_sql_regression.py
       - run: php tools/forum-ai-writing-unit.php

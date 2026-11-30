@@ -66,27 +66,41 @@ final class DatabaseManager
     /**
      * @template T
      * @param callable(PDO):T $callback
+     * @param bool $readOnly Use a deferred SQLite snapshot for read-only work.
      * @return T
      */
-    public function transaction(callable $callback): mixed
+    public function transaction(callable $callback, bool $readOnly = false): mixed
     {
         $pdo = $this->connection();
         $savepoint = null;
         $started = false;
         $opened = false;
+        $sqliteImmediate = false;
         $start=hrtime(true);$wall=microtime(true);$trace=\CajeerEngine\Observability\TraceScope::child();$previousTrace=\CajeerEngine\Observability\TraceScope::enter($trace);$outcome='failure';
         ++$this->transactionDepth;
         try {
             $started = !$pdo->inTransaction();
-            if ($started) $pdo->beginTransaction();
-            else {
+            if ($started) {
+                // A deferred SQLite transaction can take a read snapshot before
+                // its first write (including during statement preparation). In
+                // WAL mode an obsolete snapshot cannot be upgraded, regardless
+                // of busy_timeout. Reserve the writer before invoking callbacks.
+                $sqliteImmediate = !$readOnly && $this->driver() === 'sqlite';
+                if ($sqliteImmediate) $pdo->exec('BEGIN IMMEDIATE');
+                else $pdo->beginTransaction();
+            } else {
                 $savepoint='ce_sp_'.(++$this->savepointSequence);
                 $pdo->exec('SAVEPOINT '.$savepoint);
             }
             $opened = true;
             $result = $callback($pdo);
             if ($this->pdo !== $pdo) throw new DatabaseUnavailable('Transaction connection was invalidated');
-            if ($started) $pdo->commit();
+            if ($started) {
+                // Match the explicit SQL BEGIN; do not rely on PDO's internal
+                // bookkeeping for transactions started with an SQL statement.
+                if ($sqliteImmediate) $pdo->exec('COMMIT');
+                else $pdo->commit();
+            }
             elseif($savepoint!==null) $pdo->exec('RELEASE SAVEPOINT '.$savepoint);
             $outcome='success';return $result;
         } catch (Throwable $e) {
@@ -97,7 +111,7 @@ final class DatabaseManager
                 throw new DatabaseUnavailable('Database connection lost during transaction',0,$e);
             }
             if ($opened && $this->pdo === $pdo) {
-                try { self::rollbackTransaction($pdo, $savepoint); }
+                try { self::rollbackTransaction($pdo, $savepoint, $sqliteImmediate); }
                 catch (Throwable $rollback) {
                     $this->disconnect();
                     // Preserve the original failure rather than hiding it with rollback errors.
@@ -118,13 +132,14 @@ final class DatabaseManager
         return $state==='HY000'&&$native===7&&preg_match('/terminating connection due to administrator command|server closed the connection unexpectedly|no connection to the server|connection (?:is )?(?:lost|closed)|SSL connection has been closed unexpectedly/i',$e->getMessage())===1;
     }
 
-    private static function rollbackTransaction(PDO $pdo, ?string $savepoint): void
+    private static function rollbackTransaction(PDO $pdo, ?string $savepoint, bool $sqliteImmediate): void
     {
         if (!$pdo->inTransaction()) {
             return;
         }
         if ($savepoint === null) {
-            $pdo->rollBack();
+            if ($sqliteImmediate) $pdo->exec('ROLLBACK');
+            else $pdo->rollBack();
             return;
         }
         $pdo->exec('ROLLBACK TO SAVEPOINT ' . $savepoint);
@@ -141,7 +156,7 @@ final class DatabaseManager
         return $this->transaction(function(PDO $pdo)use($callback,$driver){
             if($driver==='pgsql')$pdo->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
             return $callback($pdo);
-        });
+        }, readOnly: true);
     }
 
     /** @return array<string, mixed> */
