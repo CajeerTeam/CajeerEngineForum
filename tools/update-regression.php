@@ -1,6 +1,7 @@
 <?php
 /** Real ZIP, Ed25519, SQLite data and file recovery tests. A synthetic dist is used only for failure injection. */
 declare(strict_types=1);
+use CajeerEngine\Admin\AdminAssetPublisher;
 use CajeerEngine\Backup\BackupManager;
 use CajeerEngine\Backup\DatabaseBackup;
 use CajeerEngine\Release\ReleaseBuilder;
@@ -9,11 +10,12 @@ use CajeerEngine\Runtime\ConfigRepository;
 use CajeerEngine\Update\OperationFiles as F;
 use CajeerEngine\Update\OperationLock;
 use CajeerEngine\Update\ReleaseSignature;
+use CajeerEngine\Update\ReleaseTrust;
 use CajeerEngine\Update\UpdateManager;
 $root=dirname(__DIR__);
 spl_autoload_register(static function(string $class)use($root):void { if (str_starts_with($class,'CajeerEngine\\')) { $p=$root.'/core/'.str_replace('\\','/',substr($class,13)).'.php'; if(is_file($p))require $p; } });
 function check(bool $v,string $s):void { if(!$v)throw new RuntimeException($s); echo "PASS $s\n"; }
-function reject(callable $f,string $s):void { try{$f();}catch(Throwable){check(true,$s);return;}throw new RuntimeException('Not rejected: '.$s); }
+function reject(callable $f,string $s,?string $reason=null):void { try{$f();}catch(Throwable $e){if($reason!==null&&!str_contains($e->getMessage(),$reason))throw new RuntimeException('Unexpected rejection: '.$s,0,$e);check(true,$s);return;}throw new RuntimeException('Not rejected: '.$s); }
 function clean(string $p):void { if(!is_dir($p))return;foreach(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($p,FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST)as $i){if($i->isDir()&&!$i->isLink())rmdir($i->getPathname());else unlink($i->getPathname());}rmdir($p); }
 function sql(string $db,string $sql,bool $query=false):string {
     if(in_array('sqlite',PDO::getAvailableDrivers(),true)) { $p=new PDO('sqlite:'.$db,null,null,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]); return $query?(string)$p->query($sql)->fetchColumn():(string)$p->exec($sql); }
@@ -21,10 +23,31 @@ function sql(string $db,string $sql,bool $query=false):string {
     $tmp=tempnam(sys_get_temp_dir(),'ce-sql-');
     try { DatabaseBackup::run([$python,'-I','-c','import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); q=c.execute(sys.argv[2]) if sys.argv[3]=="1" else c.executescript(sys.argv[2]); print(q.fetchone()[0] if sys.argv[3]=="1" else "ok"); c.commit(); c.close()',$db,$sql,$query?'1':'0'],[],$tmp);return trim((string)file_get_contents($tmp)); } finally {unlink($tmp);}
 }
+// A synthetic release must satisfy the same asset identity and integrity checks
+// as a real release. Only the extracted temporary fixture is modified.
+function fixtureEdition(string $target,string $from,string $to):void {
+    $release=F::read($target.'/release.json');
+    if($release['edition_version']!==$from)throw new RuntimeException('Unexpected fixture release version');
+    $release['edition_version']=$to;F::json($target.'/release.json',$release,0644);
+    check(!(new AdminAssetPublisher($target))->manifest()['ready'],'stale edition assets rejected for '.$to);
+    foreach(['admin/static','public/admin'] as $base){
+        foreach(['index.html'=>['/admin/assets/admin-app.css?v='.$from.'"'=>'/admin/assets/admin-app.css?v='.$to.'"','/admin/assets/admin-app.js?v='.$from.'"'=>'/admin/assets/admin-app.js?v='.$to.'"'],
+            'assets/admin-app.js'=>["const FORUM_EDITION = '".$from."'"=>"const FORUM_EDITION = '".$to."'"]] as $file=>$replacements){
+            $path=$target.'/'.$base.'/'.$file;$contents=file_get_contents($path);
+            foreach($replacements as $old=>$new){
+                $contents=str_replace($old,$new,$contents,$count);
+                if($count!==1)throw new RuntimeException('Unexpected fixture asset identity: '.$base.'/'.$file);
+            }
+            F::write($path,$contents,0644);
+        }
+    }
+    $publisher=new AdminAssetPublisher($target);
+    check($publisher->manifest(true)['ready']&&$publisher->manifest()['ready'],'versioned fixture assets and manifest verified for '.$to);
+}
 $work=sys_get_temp_dir().'/ce-update-test-'.bin2hex(random_bytes(8));mkdir($work,0700);
 try {
     if(!in_array('sqlite',PDO::getAvailableDrivers(),true)&&!getenv('BACKUP_SQLITE_PYTHON')) { foreach(['/usr/local/bin/python3','/usr/bin/python3']as $p)if(is_executable($p)){putenv('BACKUP_SQLITE_PYTHON='.$p);break;} }
-    putenv('DB_DRIVER=sqlite');putenv('SQLITE_DATABASE=storage/database/cajeer.sqlite');putenv('STORAGE_DRIVER=local');putenv('STORAGE_LOCAL_PATH=storage/app');putenv('QUEUE_DRIVER=file');
+    putenv('DB_DRIVER=sqlite');putenv('SQLITE_DATABASE=storage/database/cajeer.sqlite');putenv('STORAGE_DRIVER=local');putenv('STORAGE_LOCAL_PATH=storage/app');putenv('QUEUE_DRIVER=file');putenv('CACHE_DRIVER=file');putenv('RATE_LIMIT_DRIVER=file');putenv('FORUM_CACHE_ENABLED=false');
     ReleaseSignature::generate($work.'/secret.key',$work.'/public.key');ReleaseSignature::generate($work.'/other.key',$work.'/other.pub');
     F::write($work.'/backup.key',base64_encode(random_bytes(32))."\n");putenv('UPDATE_TRUSTED_PUBLIC_KEY_FILE='.$work.'/public.key');putenv('BACKUP_KEY_FILE='.$work.'/backup.key');
     $source=(new ReleaseBuilder($root))->build(false,'source',$work.'/source');
@@ -37,8 +60,7 @@ try {
     $old=$work.'/old';(new PharData($source['target']))->extractTo($old);$old.='/cajeerengine';
     $config=new ConfigRepository($old);$manager=new UpdateManager($old,$config);
     check($manager->verifyPackage($source['target'],$source['sha256'])['ok'],'signed release inventory and checksums verified');
-    reject(fn()=>$manager->apply(['package'=>$source['target'],'no_backup'=>true]),'backup cannot be bypassed');
-    reject(fn()=>$manager->apply(['package'=>$source['target'],'force'=>true]),'source cannot be applied even with force');
+    reject(fn()=>$manager->apply(['package'=>$source['target'],'no_backup'=>true]),'backup cannot be bypassed','Safety steps cannot be disabled: no_backup');
     $shared=OperationLock::acquire($old,false);reject(fn()=>OperationLock::acquire($old,true),'active HTTP lease blocks exclusive update');OperationLock::release($shared);
     $ex=OperationLock::acquire($old,true);reject(fn()=>OperationLock::acquire($old,false),'exclusive update blocks HTTP/worker lease');OperationLock::release($ex);
     $childPath=$work.'/child.lock';$ch=OperationLock::childGuard($childPath);reject(fn()=>OperationLock::childGuard($childPath),'orphan subprocess lease blocks recovery');OperationLock::release($ch);
@@ -47,6 +69,7 @@ try {
     F::write($old.'/.env',"DB_DRIVER=sqlite\nSQLITE_DATABASE=storage/database/cajeer.sqlite\nAPP_KEY=secret-example\n",0640);
     F::write($old.'/storage/app/installed.lock','{}');F::write($old.'/storage/app/content/test.json','{"value":"before"}');F::write($old.'/public/uploads/test.txt','before',0644);
     F::write($old.'/storage/queue/job.json','{"pending":true}');
+    reject(fn()=>$manager->apply(['package'=>$source['target'],'force'=>true]),'source cannot be applied even with force','Only Forum Edition dist can be applied');
     // Synthetic test postcheck: the actual updater invokes this in a new process. No fake production dependencies are shipped.
     $fixtureCheck=<<<'CODE'
 <?php
@@ -68,9 +91,9 @@ CODE;
     check($b->restore($backup['id'])['ok'],'standalone restore completes');check(sql($db,'SELECT value FROM example',true)==='before'&&sql($db,"SELECT count(*) FROM sqlite_master WHERE name='extra'",true)==='0','database contents and schema restored');check(file_get_contents($old.'/storage/app/content/test.json')===$original&&!is_file($old.'/public/uploads/new.txt')&&is_file($old.'/storage/queue/job.json'),'files restored, new files removed, queue restored');check((fileperms($old.'/.env')&0777)===0640,'environment permissions restored');
     check($manager->maintenanceState()['enabled'],'standalone restore leaves maintenance enabled');$manager->disableMaintenance();
     // Synthetic dist only for testing transactional mechanics without requiring Composer packages in this environment.
-    $oldVersion=(new CajeerEngine\Forum\ForumVersion($old))->current();$versionParts=explode('.',$oldVersion);$nextVersion=$versionParts[0].'.'.$versionParts[1].'.'.((int)$versionParts[2]+1);
+    $identity=new CajeerEngine\Forum\ForumVersion($old);$oldVersion=$identity->current();$upstreamVersion=$identity->upstream();$versionParts=explode('.',$oldVersion);$nextVersion=$versionParts[0].'.'.$versionParts[1].'.'.((int)$versionParts[2]+1);$failureVersion=$versionParts[0].'.'.$versionParts[1].'.'.((int)$versionParts[2]+2);
     $target=$work.'/target';(new PharData($source['target']))->extractTo($target);$target.='/cajeerengine';
-    $release=F::read($target.'/release.json');$release['edition_version']=$nextVersion;F::json($target.'/release.json',$release,0644);
+    fixtureEdition($target,$oldVersion,$nextVersion);
     // Real inventory verification is exercised; these are intentionally test-only stub package files.
     $pkg=['name'=>'fixture/only','version'=>'1.0.0','type'=>'library','dist'=>['reference'=>'test']];
     F::json($target.'/composer.lock',['packages'=>[$pkg]],0644);F::json($target.'/vendor/composer/installed.json',['packages'=>[$pkg],'dev'=>false],0644);
@@ -79,17 +102,22 @@ CODE;
     F::write($target.'/tools/update-postcheck.php',$fixtureCheck,0644);F::write($target.'/core/new-update.php',"<?php // test only\n",0644);
     F::write($old.'/vendor/old-package/obsolete.php','<?php // old',0644);
     $dist=(new ReleaseBuilder($target))->build(false,'dist',$work.'/target-release');ReleaseSignature::sign($dist['target'],$work.'/secret.key');
-    reject(fn()=>$manager->apply(['package'=>$dist['target'],'version'=>'9.9.9','dry_run'=>true]),'approved target version must match signed dist');
+    reject(fn()=>$manager->apply(['package'=>$dist['target'],'version'=>'9.9.9','dry_run'=>true]),'approved target version must match signed dist','Approved target version differs from signed package');
     $historyBefore=$manager->history()['items'];
     $dry=$manager->apply(['package'=>$dist['target'],'dry_run'=>true]);check($dry['ok']&&in_array('core/new-update.php',$dry['copy_plan']['files'],true),'signed dist physical staging dry-run');check(!is_file($old.'/core/new-update.php'),'dry-run does not modify live code');
     check(!is_dir($old.'/storage/app/updates/transactions/'.$dry['id'])&&$manager->history()['items']===$historyBefore,'dry-run removes stage and does not create transaction history');
     check($dry['preflight']['space']['backup_estimate_bytes']>0,'preflight estimates real recovery inventory');
-    $stage=$manager->publish($dist['target']);$request=$manager->request('apply',['package'=>$stage['id'],'sha256'=>$stage['sha256'],'confirm'=>true],'admin-test');
-    reject(fn()=>$manager->request('apply',['package'=>$stage['id'],'sha256'=>str_repeat('0',64),'confirm'=>true],'admin-test'),'web request bound to exact staged digest');
-    $applied=$manager->runRequest($request['id']);check($manager->history()['items'][0]['state']==='committed','durable update history records commit');check($applied['ok']&&(new CajeerEngine\Forum\ForumVersion($old))->current()===$nextVersion && trim(file_get_contents($old.'/VERSION'))==='1.3.0','queued signed update commits');check(sql($db,'SELECT value FROM example',true)==='after'&&is_file($old.'/core/new-update.php')&&!is_file($old.'/vendor/old-package/obsolete.php'),'update changes data/code and removes stale vendor');
-    reject(fn()=>$manager->rollback(),'committed rollback requires confirmation');$rollback=$manager->rollback(null,true);check($manager->history()['items'][0]['state']==='rolled_back','durable update history records rollback');check($rollback['ok']&&(new CajeerEngine\Forum\ForumVersion($old))->current()===$oldVersion && trim(file_get_contents($old.'/VERSION'))==='1.3.0','committed rollback restores release');check(sql($db,'SELECT value FROM example',true)==='before'&&!is_file($old.'/core/new-update.php')&&is_file($old.'/vendor/old-package/obsolete.php'),'rollback restores DB and deleted files, removes additions');
+    $stage=$manager->publish($dist['target']);
+    reject(fn()=>$manager->request('apply',['package'=>$stage['id'],'sha256'=>str_repeat('0',64),'confirm'=>true],'admin-test'),'web request bound to exact staged digest','Select the exact newer staged artifact and digest');
+    $request=$manager->request('apply',['package'=>$stage['id'],'sha256'=>$stage['sha256'],'confirm'=>true],'admin-test');
+    $applied=$manager->runRequest($request['id']);check($manager->history()['items'][0]['state']==='committed','durable update history records commit');check($applied['ok']&&(new CajeerEngine\Forum\ForumVersion($old))->current()===$nextVersion && trim(file_get_contents($old.'/VERSION'))===$upstreamVersion,'queued signed update commits');check(sql($db,'SELECT value FROM example',true)==='after'&&is_file($old.'/core/new-update.php')&&!is_file($old.'/vendor/old-package/obsolete.php'),'update changes data/code and removes stale vendor');
+    reject(fn()=>$manager->rollback(),'committed rollback requires confirmation');$rollback=$manager->rollback(null,true);check($manager->history()['items'][0]['state']==='rolled_back','durable update history records rollback');check($rollback['ok']&&(new CajeerEngine\Forum\ForumVersion($old))->current()===$oldVersion && trim(file_get_contents($old.'/VERSION'))===$upstreamVersion,'committed rollback restores release');check(sql($db,'SELECT value FROM example',true)==='before'&&!is_file($old.'/core/new-update.php')&&is_file($old.'/vendor/old-package/obsolete.php'),'rollback restores DB and deleted files, removes additions');
+    // A changed package must use a distinct release identity; never bypass the immutable digest pin.
+    $pinPath=$old.'/storage/app/updates/trust-pins/'.hash('sha256',$nextVersion).'.json';
+    check(F::read($pinPath)['sha256']===$dist['sha256'],'rollback preserves the authenticated release pin');
+    fixtureEdition($target,$nextVersion,$failureVersion);
     F::write($target.'/core/fail-update.php','<?php // failure injection',0644);$bad=(new ReleaseBuilder($target))->build(false,'dist',$work.'/failed-release');ReleaseSignature::sign($bad['target'],$work.'/secret.key');
-    $failed=$manager->apply(['package'=>$bad['target']]);check(!$failed['ok']&&$failed['state']==='rolled_back','failed postcheck triggers automatic recovery');check(sql($db,'SELECT value FROM example',true)==='before'&&!is_file($old.'/core/fail-update.php')&&!OperationLock::maintenance($old),'automatic recovery restores DB/files and reopens only after verify');
+    $failed=$manager->apply(['package'=>$bad['target']]);check(!$failed['ok']&&$failed['state']==='rolled_back','failed postcheck triggers automatic recovery');check(F::read($pinPath)['sha256']===$dist['sha256']&&F::read($old.'/storage/app/updates/trust-pins/'.hash('sha256',$failureVersion).'.json')['sha256']===$bad['sha256'],'both release digest pins survive rollback');check(sql($db,'SELECT value FROM example',true)==='before'&&!is_file($old.'/core/fail-update.php')&&!OperationLock::maintenance($old),'automatic recovery restores DB/files and reopens only after verify');
     $backupRequest=$manager->request('backup',['confirm'=>true],'admin-test');check($manager->runRequest($backupRequest['id'])['ok'],'operator runs queued backup request');
     // Journal recovery after process death: set a durable interrupted state using the real committed transaction backup.
     $tx=$old.'/storage/app/updates/transactions/'.$failed['id'];$journal=F::read($tx.'/journal.json');$journal['state']='migrating';F::json($old.'/storage/app/updates/active.json',$journal);F::write($old.'/core/new-update.php','<?php // interrupted',0644);sql($db,"UPDATE example SET value='interrupted'");
