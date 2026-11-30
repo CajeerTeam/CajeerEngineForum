@@ -119,16 +119,40 @@ CODE;
     F::write($target.'/core/fail-update.php','<?php // failure injection',0644);$bad=(new ReleaseBuilder($target))->build(false,'dist',$work.'/failed-release');ReleaseSignature::sign($bad['target'],$work.'/secret.key');
     $failed=$manager->apply(['package'=>$bad['target']]);check(!$failed['ok']&&$failed['state']==='rolled_back','failed postcheck triggers automatic recovery');check(F::read($pinPath)['sha256']===$dist['sha256']&&F::read($old.'/storage/app/updates/trust-pins/'.hash('sha256',$failureVersion).'.json')['sha256']===$bad['sha256'],'both release digest pins survive rollback');check(sql($db,'SELECT value FROM example',true)==='before'&&!is_file($old.'/core/fail-update.php')&&!OperationLock::maintenance($old),'automatic recovery restores DB/files and reopens only after verify');
     $backupRequest=$manager->request('backup',['confirm'=>true],'admin-test');check($manager->runRequest($backupRequest['id'])['ok'],'operator runs queued backup request');
-    // Journal recovery after process death: set a durable interrupted state using the real committed transaction backup.
-    $tx=$old.'/storage/app/updates/transactions/'.$failed['id'];$journal=F::read($tx.'/journal.json');$journal['state']='migrating';F::json($old.'/storage/app/updates/active.json',$journal);F::write($old.'/core/new-update.php','<?php // interrupted',0644);sql($db,"UPDATE example SET value='interrupted'");
+    // A stale active pointer must not override a durable terminal decision.
+    $tx=$old.'/storage/app/updates/transactions/'.$failed['id'];
+    $journal=F::read($tx.'/journal.json');
+    $activePath=$old.'/storage/app/updates/active.json';
+    check($journal['recovery_protocol']===2&&$journal['state']==='rolled_back'&&$journal['restored']===true,'durable rollback already completed');
+    $interrupted=array_replace($journal,['state'=>'migrating','mutation_started'=>true,'restored'=>false]);
+    F::json($activePath,$interrupted);
+    sql($db,"UPDATE example SET value='after-rollback'");
+    $reconciled=$manager->rollback(null,false,$journal['id']);
+    check($reconciled['ok']&&$reconciled['state']==='rolled_back'&&($reconciled['reconciled']??false)&&!OperationLock::active($old)&&sql($db,'SELECT value FROM example',true)==='after-rollback','stale active pointer reconciles without destroying post-rollback writes');
+    // Simulate process death before rollback: BOTH durable records must represent
+    // an interrupted mutation, not a finished transaction with a stale pointer.
+    // The real authenticated pre-update backup and independent launcher are reused
+    // only in this disposable fixture. Never rewrite a production terminal journal.
+    F::json($tx.'/journal.json',$interrupted);
+    F::json($activePath,$interrupted);
+    $manager->enableMaintenance('Simulated interrupted update');
+    F::write($old.'/core/new-update.php','<?php // interrupted',0644);
+    sql($db,"UPDATE example SET value='interrupted'");
+    check(CajeerEngine\Update\RecoveryJournal::active($old)['state']==='migrating'&&OperationLock::maintenance($old),'interrupted durable journal requires recovery');
     reject(fn()=>$manager->disableMaintenance(),'active recovery cannot be reopened');
-    $child=OperationLock::childGuard($tx.'/'.$journal['child_lock']);reject(fn()=>$manager->rollback(),'recovery refuses while orphan child holds lease');OperationLock::release($child);
-    $snapshot=$old.'/storage/app/backups/production/'.$journal['backup'].'/files/core/Update/UpdateManager.php';
+    $child=OperationLock::childGuard($tx.'/'.$interrupted['child_lock']);
+    try { reject(fn()=>$manager->rollback(),'recovery refuses while orphan child holds lease','An update subprocess is still running'); }
+    finally { OperationLock::release($child); }
+    $snapshot=$old.'/storage/app/backups/production/'.$interrupted['backup'].'/files/core/Update/UpdateManager.php';
     $originalCode=file_get_contents($snapshot); file_put_contents($snapshot,'<?php throw new RuntimeException("tampered");');
-    reject(fn()=>DatabaseBackup::run([PHP_BINARY,$tx.'/recover.php']),'emergency launcher rejects altered recovery code before execution');
-    file_put_contents($snapshot,$originalCode);
+    try { reject(fn()=>DatabaseBackup::run([PHP_BINARY,$tx.'/recover.php']),'emergency launcher rejects altered recovery code before execution','Recovery snapshot checksum mismatch: core/Update/UpdateManager.php'); }
+    finally { file_put_contents($snapshot,$originalCode); }
+    check(OperationLock::active($old)&&sql($db,'SELECT value FROM example',true)==='interrupted'&&is_file($old.'/core/new-update.php'),'rejected recovery leaves live data unchanged and gate closed');
     F::write($old.'/core/Update/UpdateManager.php','<?php // interrupted PHP replacement',0644);
-    DatabaseBackup::run([PHP_BINARY,$tx.'/recover.php']);
-    check(sql($db,'SELECT value FROM example',true)==='before'&&!is_file($old.'/core/new-update.php')&&str_contains(file_get_contents($old.'/core/Update/UpdateManager.php'),'final class UpdateManager'),'emergency launcher restores prior code and DB without live updater');
+    $recoveryOutput=$work.'/emergency-recovery.json';
+    DatabaseBackup::run([PHP_BINARY,$tx.'/recover.php'],[],$recoveryOutput);
+    $emergency=F::read($recoveryOutput);$finalJournal=F::read($tx.'/journal.json');
+    check($emergency['ok']&&$emergency['state']==='rolled_back'&&$emergency['id']===$interrupted['id']&&empty($emergency['reconciled'])&&$finalJournal['state']==='rolled_back'&&$finalJournal['restored']===true,'emergency launcher performs actual recovery rather than terminal reconciliation');
+    check(sql($db,'SELECT value FROM example',true)==='before'&&!is_file($old.'/core/new-update.php')&&str_contains(file_get_contents($old.'/core/Update/UpdateManager.php'),'final class UpdateManager')&&!OperationLock::active($old)&&!OperationLock::maintenance($old),'emergency launcher restores prior code and DB without live updater');
     echo "Update regression passed (SQLite; synthetic dist only for failure-injection, not CMS E2E)\n";
 }finally{clean($work);}
