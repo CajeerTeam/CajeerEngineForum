@@ -39,6 +39,7 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(s['worker']['depends_on']['scheduler']['condition'],'service_healthy')
         self.assertTrue(all(s['gateway']['depends_on'][n]['condition']=='service_healthy' for n in ('app','worker','scheduler')))
         self.assertEqual(s['init']['environment']['CE_QUEUE_DRIVER'],'${CE_QUEUE_DRIVER:-pgsql}')
+        self.assertEqual(s['init']['environment']['CE_UPDATE_AUTO_CHECK_ENABLED'],'${CE_UPDATE_AUTO_CHECK_ENABLED:-}')
         self.assertIn('POSTGRES_PASSWORD_FILE', (HERE/'postgres-start.sh').read_text())
         self.assertIn('NOSUPERUSER NOCREATEROLE', (HERE/'postgres-init.sh').read_text())
         self.assertIn('appendonly yes', (HERE/'redis-start.sh').read_text())
@@ -56,6 +57,13 @@ class ContainerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d=pathlib.Path(d).resolve(); config=d/'config'; off=d/'offsite'; config.mkdir();off.mkdir();(config/'policy.json').write_text('{}')
             site=d/'site.env'; site.write_text('CE_RELEASE_VERSION=0.8.4\nCE_RELEASE_SHA256='+'a'*64+'\nCE_DOMAIN=forum.test\nCE_ADMIN_EMAIL=admin@example.invalid\nCE_NAMESPACE=backup-ci\nCE_SECRETS_DIR=/secure\n')
+            from update import read_site
+            original=site.read_text()
+            site.write_text(original+'CE_UPDATE_AUTO_CHECK_ENABLED=false\n')
+            self.assertEqual(read_site(site)['CE_UPDATE_AUTO_CHECK_ENABLED'],'false')
+            site.write_text(original+'CE_UPDATE_AUTO_CHECK_ENABLED=invalid\n')
+            with self.assertRaises(ValueError): read_site(site)
+            site.write_text(original)
             project='backup-test-'+uuid.uuid4().hex[:12]
             args=['backup.py','run','--project',project,'--env-file',str(site),'--config-dir',str(config),'--offsite-dir',str(off),'--force']
             with patch('sys.argv',args),patch.object(b.subprocess,'check_output',return_value='unix:///var/run/docker.sock\n'),patch.object(b.subprocess,'run') as run:

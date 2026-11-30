@@ -1599,9 +1599,12 @@ class BrowserTests(unittest.TestCase):
                     admin_page.get_by_role('button',name='Сохранить метаданные',exact=True).click()
                     expect(admin_page.locator('.thread-prefix')).to_have_text('Browser prefix')
                     expect(admin_page.get_by_role('link',name='#browser-tag',exact=True)).to_be_visible()
+                    # Metadata save rerenders asynchronously; wait for the real posts, not just tags.
+                    expect(admin_page.locator('article.post').filter(has_text='Browser reply')).to_be_visible()
+                    expect(admin_page.locator('article.post').nth(1)).to_be_visible()
                     original_post_count = admin_page.locator('article.post').count()
                     self.assertGreaterEqual(original_post_count, 2)
-                    admin_page.locator('input[name=post-selection]').first.check()
+                    admin_page.locator('article.post').filter(has_text='Browser reply').locator('input[name=post-selection]').check()
                     admin_page.get_by_role('button',name='Разделить тему',exact=True).click()
                     admin_page.locator('[name=title]').fill('Browser split topic')
                     admin_page.once('dialog',lambda dialog: dialog.accept())

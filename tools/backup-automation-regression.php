@@ -51,10 +51,22 @@ PY,$db,$source.'/migrations/sqlite']);
     reject(fn()=>new OffsiteBackup($root,BackupPolicy::parse(array_replace($policyData,['require_separate_device'=>true]))),'same-device fallback rejected by default');
     reject(fn()=>BackupPolicy::parse(array_replace($policyData,['daily'=>0])),'retention cannot disable all daily copies');
     reject(fn()=>BackupPolicy::parse(array_replace($policyData,['destination'=>['type'=>'s3','bucket'=>'test-bucket','prefix'=>'../bad','endpoint'=>'http://host']])),'unsafe S3 prefix/endpoint rejected');
-    $manual=$manager->create()['id'];$first=$run();$id1=$first['latest_local_id'];
+    $manual=$manager->create()['id'];
+    // Use the operator dispatcher, not only the underlying service, for the first real capture.
+    $cli=static function(array $args)use($root):array {
+        check(\CajeerEngine\Console\OperationsCli::handles($args),'backup CLI handles '.$args[1]);
+        ob_start();try{$exit=\CajeerEngine\Console\OperationsCli::run($root,$args);$output=(string)ob_get_contents();}finally{ob_end_clean();}
+        check($exit===0,'backup CLI succeeds '.$args[1]);return json_decode($output,true,512,JSON_THROW_ON_ERROR);
+    };
+    $first=$cli(['cajeer','backup:automation:run','--policy='.$work.'/policy.json','--json']);$id1=$first['latest_local_id'];
+    check($cli(['cajeer','backup:automation:status','--json'])['latest_offsite_id']===$id1,'automated backup status through CLI');
     check($manager->verify($manual)['automation']===null&&$manager->verify($id1)['automation']===$p->identity(),'authenticated manifest identifies only automatic recovery sets');
     check($first['ok']&&$first['pending']===0&&$first['latest_offsite_id']===$id1,'scheduled capture + verified encrypted external copy');
     $state=F::read($catalog);$r1=$state['records'][$id1];$bundle=fn($id,$r)=>$off.'/backup-ci/'.$id.'-'.$r['sha256'].'.cebackup';$file1=$bundle($id1,$r1);
+    $listing=$cli(['cajeer','backup:discover','--policy='.$work.'/policy.json','--limit=10','--json']);
+    check($listing['authenticated']===false&&$listing['objects'][0]['id']===$id1,'CLI discovery does not claim authenticity');
+    $fetched=$cli(['cajeer','backup:fetch','--policy='.$work.'/policy.json','--id='.$id1,'--sha256='.$r1['sha256'],'--file='.$work.'/cli-fetch.cebackup','--json']);
+    check($fetched['bundle_sha256']===$r1['sha256']&&F::hash($work.'/cli-fetch.cebackup')===$r1['sha256'],'CLI fetch verifies real encrypted copy');
     check(is_file($file1)&&F::hash($file1)===$r1['sha256']&&fileperms($file1)%512===0600&&!str_contains(file_get_contents($file1),'private-backup-secret'),'encrypted bytes, private mode and digest');
     check($run()['latest_local_id']===$id1&&count(F::read($catalog)['records'])===1,'interval prevents duplicate snapshot');
     $manager->drill($file1,$work.'/drill',300,3600);check(!is_dir($work.'/drill'),'real bundle decrypted and database/files restored in isolated drill');

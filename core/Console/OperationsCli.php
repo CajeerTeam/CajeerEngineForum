@@ -13,12 +13,24 @@ use CajeerEngine\Update\UpdateManager;
 /** Operational CLI remains available without Composer; never execute through HTTP. */
 final class OperationsCli
 {
-    public const COMMANDS=['backup:create','stable:backup','backup:list','backup:verify','backup:restore','backup:keygen','backup:export','backup:import','backup:drill','release:keygen','release:sign','update:verify-signature','update:integrity','update:download','update:operator:once','update:apply','update:rollback','update:stage','update:requests','update:run','update:status','maintenance:on','maintenance:off','maintenance:status','import:execute','import:requests','keys:status','keys:rekey','keys:generate'];
+    public const COMMANDS=['backup:create','stable:backup','backup:list','backup:verify','backup:restore','backup:keygen','backup:export','backup:import','backup:drill','backup:automation:run','backup:automation:status','backup:discover','backup:fetch','backup:recover','release:keygen','release:sign','update:verify-signature','update:integrity','update:download','update:operator:once','update:apply','update:rollback','update:stage','update:requests','update:run','update:status','maintenance:on','maintenance:off','maintenance:status','import:execute','import:requests','keys:status','keys:rekey','keys:generate'];
     public static function handles(array $argv): bool { return in_array($argv[1]??'',self::COMMANDS,true)||(($argv[1]??'')==='update'&&in_array('--apply',$argv,true)); }
     public static function run(string $root,array $argv): int
     {
         try {
             $c=$argv[1]??''; $o=self::options($argv);
+            $backupOptions=match($c) {
+                'backup:automation:run'=>['policy','force','json'],
+                'backup:automation:status'=>['json'],
+                'backup:discover'=>['policy','limit','cursor','json'],
+                'backup:fetch'=>['policy','id','sha256','file','json'],
+                'backup:recover'=>['file','key','target','profile','rto-seconds','rpo-seconds','yes','json'],
+                default=>null,
+            };
+            if ($backupOptions!==null) {
+                if (array_diff(array_keys($o),$backupOptions)) throw new \RuntimeException('Unknown backup option');
+                foreach (['force','yes','json'] as $flag) if (isset($o[$flag])&&$o[$flag]!==true) throw new \RuntimeException('Use --'.$flag.' without a value');
+            }
             if (is_file($root.'/storage/app/extensions/deployment.json') && in_array($c,['backup:create','stable:backup','backup:restore','update:apply','update','update:rollback','update:run','import:execute','maintenance:off'],true)) throw new \RuntimeException('Recover extension deployment first');
             $required=static fn($name)=>isset($o[$name])&&is_string($o[$name])&&$o[$name]!==''?$o[$name]:throw new \RuntimeException('Provide --'.$name.'=...');
             if ($c==='release:keygen') $result=ReleaseSignature::generate(self::externalKey($root,$required('secret-key')),self::externalKey($root,$required('public-key')));
@@ -50,6 +62,11 @@ final class OperationsCli
                     'backup:export'=>(new BackupManager($root,$config))->exportBundle($required('id'),$required('file')),
                     'backup:import'=>(new BackupManager($root,$config))->importBundle($required('file')),
                     'backup:drill'=>(new BackupManager($root,$config))->drill($required('file'),$required('workspace'),self::seconds($o,'rto-seconds'),self::seconds($o,'rpo-seconds')),
+                    'backup:automation:run'=>(new \CajeerEngine\Backup\AutomatedBackup($root,$config,\CajeerEngine\Backup\BackupPolicy::load($root,$required('policy'))))->run(isset($o['force'])),
+                    'backup:automation:status'=>\CajeerEngine\Backup\AutomatedBackup::status($root),
+                    'backup:discover'=>(new \CajeerEngine\Backup\OffsiteBackup($root,\CajeerEngine\Backup\BackupPolicy::load($root,$required('policy')),true))->discover(isset($o['limit'])?self::seconds($o,'limit'):100,isset($o['cursor'])?$required('cursor'):null),
+                    'backup:fetch'=>(new \CajeerEngine\Backup\OffsiteBackup($root,\CajeerEngine\Backup\BackupPolicy::load($root,$required('policy')),true))->fetch($required('id'),$required('sha256'),$required('file')),
+                    'backup:recover'=>isset($o['yes'])?(new \CajeerEngine\Backup\ColdRecovery($root))->run($required('file'),$required('key'),$required('target'),$required('profile'),self::seconds($o,'rto-seconds'),self::seconds($o,'rpo-seconds')):throw new \RuntimeException('Fresh host recovery requires --yes'),
                     'backup:list'=>(new BackupManager($root,$config))->list(),
                     'backup:verify'=>(new BackupManager($root,$config))->verify($required('id')),
                     'backup:restore'=>isset($o['yes'])?(new BackupManager($root,$config))->restore($required('id')):throw new \RuntimeException('Restore replaces database and files; pass --yes'),

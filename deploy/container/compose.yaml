@@ -86,6 +86,7 @@ services:
       CE_ADMIN_EMAIL: ${CE_ADMIN_EMAIL:?set admin email}
       CE_NAMESPACE: ${CE_NAMESPACE:?set unique namespace}
       CE_QUEUE_DRIVER: ${CE_QUEUE_DRIVER:-pgsql}
+      CE_UPDATE_AUTO_CHECK_ENABLED: ${CE_UPDATE_AUTO_CHECK_ENABLED:-}
       CE_RATE_LIMIT_GLOBAL: ${CE_RATE_LIMIT_GLOBAL:-}
       CE_RATE_LIMIT_FORUM_SEARCH: ${CE_RATE_LIMIT_FORUM_SEARCH:-}
     secrets: [db_password, redis_password, admin_password, backup_key]

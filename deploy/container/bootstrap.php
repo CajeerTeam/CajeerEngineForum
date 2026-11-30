@@ -24,6 +24,12 @@ try {
     $namespace=getenv('CE_NAMESPACE')?:'';
     if (!preg_match('/^[A-Za-z0-9_.-]{1,80}$/D',$namespace)) throw new RuntimeException('Invalid Redis namespace');
     $runtime=['REDIS_HOST'=>'redis','REDIS_PORT'=>'6379','REDIS_PASSWORD'=>$redisPassword,'REDIS_DATABASE'=>'0','FORUM_REDIS_NAMESPACE'=>$namespace,'FORUM_CACHE_ENABLED'=>'true','CACHE_DRIVER'=>'redis','RATE_LIMIT_DRIVER'=>'redis','QUEUE_DRIVER'=>$queue,'QUEUE_REDIS_PREFIX'=>'ce:queue:'.$namespace.':','SCHEDULER_DRIVER'=>'pgsql','BACKUP_KEY_FILE'=>'/run/ce-keys/backup.key','UPDATE_TRUSTED_PUBLIC_KEY_FILE'=>'/opt/ce-release.pub','UPDATE_WEB_UPGRADE_ENABLED'=>'false'];
+    // Explicit operator choice. An unset option preserves the existing runtime default.
+    $discovery=getenv('CE_UPDATE_AUTO_CHECK_ENABLED');
+    if ($discovery!==false&&$discovery!=='') {
+        if (!in_array($discovery,['true','false'],true)) throw new RuntimeException('Invalid release discovery policy');
+        $runtime['UPDATE_AUTO_CHECK_ENABLED']=$discovery;
+    }
     foreach(['CE_RATE_LIMIT_GLOBAL'=>'RATE_LIMIT_GLOBAL','CE_RATE_LIMIT_FORUM_SEARCH'=>'RATE_LIMIT_FORUM_SEARCH'] as $option=>$setting){
         $value=getenv($option);
         if($value===false||$value==='')continue;

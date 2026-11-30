@@ -132,6 +132,7 @@ jobs:
       - run: php tools/forum-platform-workflows-unit.php
       - run: php tools/forum-unified-queue-regression.php
       - run: php tools/runtime-queue-resilience-regression.php
+      - run: php tools/database-transaction-recovery-regression.php
       - run: php tools/queue-regression.php
       - run: python tools/forum-tests/platform_workflows_sql_regression.py
       - run: php tools/forum-ai-writing-unit.php
@@ -994,6 +995,7 @@ jobs:
           CE_HTTPS_PORT=18443
           CE_BIND_ADDRESS=127.0.0.1
           CE_QUEUE_DRIVER=$CE_QUEUE
+          CE_UPDATE_AUTO_CHECK_ENABLED=false
           CE_RATE_LIMIT_GLOBAL=10000
           CE_RATE_LIMIT_FORUM_SEARCH=10000
           EOF

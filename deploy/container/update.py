@@ -22,7 +22,7 @@ SERVICES = ('gateway', 'worker', 'scheduler', 'app')
 STATES = {'prepared','drained','applied','activating','committed','rolling_back','rollback_activating','rolled_back'}
 KEYS = {'CE_RELEASE_VERSION','CE_RELEASE_SHA256','CE_DOMAIN','CE_ADMIN_EMAIL','CE_NAMESPACE',
         'CE_SECRETS_DIR','CE_HTTPS_PORT','CE_BIND_ADDRESS','CE_QUEUE_DRIVER',
-        'CE_LOOP_TIMEOUT_SECONDS','CE_RATE_LIMIT_GLOBAL','CE_RATE_LIMIT_FORUM_SEARCH'}
+        'CE_LOOP_TIMEOUT_SECONDS','CE_RATE_LIMIT_GLOBAL','CE_RATE_LIMIT_FORUM_SEARCH','CE_UPDATE_AUTO_CHECK_ENABLED'}
 
 
 def read_site(path):
@@ -50,6 +50,8 @@ def read_site(path):
         if name in values and (not re.fullmatch(r'[1-9][0-9]{0,6}', values[name])
                                or not minimum <= int(values[name]) <= maximum):
             raise ValueError('Invalid operator configuration: '+name)
+    if 'CE_UPDATE_AUTO_CHECK_ENABLED' in values and values['CE_UPDATE_AUTO_CHECK_ENABLED'] not in ('true','false'):
+        raise ValueError('Invalid release discovery policy')
     if not Path(values['CE_SECRETS_DIR']).is_absolute():
         raise ValueError('Absolute secret directory required')
     if not re.fullmatch(r'[1-9][0-9]{0,4}',values['CE_HTTPS_PORT']) or not 1 <= int(values['CE_HTTPS_PORT']) <= 65535:

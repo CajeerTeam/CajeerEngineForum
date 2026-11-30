@@ -13,6 +13,7 @@ final class DatabaseManager
     private ?PDO $pdo = null;
     private array $schemaCache = [];
     private int $savepointSequence = 0;
+    private int $transactionDepth = 0;
 
     public function __construct(private readonly ConfigRepository $config)
     {
@@ -37,6 +38,10 @@ final class DatabaseManager
     {
         if ($driver === null && $this->pdo instanceof PDO) {
             return $this->pdo;
+        }
+
+        if ($driver === null && $this->transactionDepth > 0) {
+            throw new DatabaseUnavailable('Cannot reconnect inside an active transaction');
         }
 
         $connectionConfig = $this->config->get('database', []);
@@ -66,25 +71,51 @@ final class DatabaseManager
     public function transaction(callable $callback): mixed
     {
         $pdo = $this->connection();
-        $started = !$pdo->inTransaction();
-
         $savepoint = null;
-        if ($started) $pdo->beginTransaction();
-        else {
-            $savepoint='ce_sp_'.(++$this->savepointSequence);
-            $pdo->exec('SAVEPOINT '.$savepoint);
-        }
-
+        $started = false;
+        $opened = false;
         $start=hrtime(true);$wall=microtime(true);$trace=\CajeerEngine\Observability\TraceScope::child();$previousTrace=\CajeerEngine\Observability\TraceScope::enter($trace);$outcome='failure';
+        ++$this->transactionDepth;
         try {
+            $started = !$pdo->inTransaction();
+            if ($started) $pdo->beginTransaction();
+            else {
+                $savepoint='ce_sp_'.(++$this->savepointSequence);
+                $pdo->exec('SAVEPOINT '.$savepoint);
+            }
+            $opened = true;
             $result = $callback($pdo);
+            if ($this->pdo !== $pdo) throw new DatabaseUnavailable('Transaction connection was invalidated');
             if ($started) $pdo->commit();
             elseif($savepoint!==null) $pdo->exec('RELEASE SAVEPOINT '.$savepoint);
             $outcome='success';return $result;
         } catch (Throwable $e) {
-            self::rollbackTransaction($pdo, $savepoint);
+            // Never replay a transaction: a lost COMMIT response may mean it committed.
+            if ($this->pdo !== $pdo && $e instanceof DatabaseUnavailable) throw $e;
+            if (self::connectionLost($e)) {
+                $this->disconnect();
+                throw new DatabaseUnavailable('Database connection lost during transaction',0,$e);
+            }
+            if ($opened && $this->pdo === $pdo) {
+                try { self::rollbackTransaction($pdo, $savepoint); }
+                catch (Throwable $rollback) {
+                    $this->disconnect();
+                    // Preserve the original failure rather than hiding it with rollback errors.
+                }
+            }
             throw $e;
-        }finally{\CajeerEngine\Observability\TraceScope::leave($previousTrace);$duration=(hrtime(true)-$start)/1e9;(new \CajeerEngine\Observability\Metrics($this->config->rootPath()))->buffered('database','transaction',$outcome,$duration);(new \CajeerEngine\Observability\TraceExporter($this->config->rootPath()))->record($trace,'database','transaction',$wall,$duration,$outcome==='success');}
+        }finally{--$this->transactionDepth;\CajeerEngine\Observability\TraceScope::leave($previousTrace);$duration=(hrtime(true)-$start)/1e9;(new \CajeerEngine\Observability\Metrics($this->config->rootPath()))->buffered('database','transaction',$outcome,$duration);(new \CajeerEngine\Observability\TraceExporter($this->config->rootPath()))->record($trace,'database','transaction',$wall,$duration,$outcome==='success');}
+    }
+
+    private static function connectionLost(Throwable $e): bool
+    {
+        if (!$e instanceof \PDOException) return false;
+        $state=(string)($e->errorInfo[0]??$e->getCode());
+        if (str_starts_with($state,'08')||in_array($state,['57P01','57P02','57P03'],true)) return true;
+        $native=(int)($e->errorInfo[1]??0);
+        if ($state==='HY000'&&in_array($native,[2006,2013,2055],true)) return true;
+        // pdo_pgsql may report a libpq transport failure as HY000/7.
+        return $state==='HY000'&&$native===7&&preg_match('/terminating connection due to administrator command|server closed the connection unexpectedly|no connection to the server|connection (?:is )?(?:lost|closed)|SSL connection has been closed unexpectedly/i',$e->getMessage())===1;
     }
 
     private static function rollbackTransaction(PDO $pdo, ?string $savepoint): void
