@@ -77,6 +77,12 @@ try{
     check($denied->getStatusCode()===403&&(json_decode((string)$denied->getContent(),true)['error']['code']??null)==='step_up_required','unconfirmed browser session cannot change theme');
     check(($api('POST','/auth/assurance/confirm',['password'=>'AdminPass12345','two_factor_code'=>''],$admin)['fresh']??false)===true,'real administrator step-up confirmed');
     check($api('GET','/forum/acp?view=themes',null,$a)['revision']===$theme['revision'],'rejected writes did not change theme revision');
+    // Login/step-up may update ce_users, whose SQL generation deliberately
+    // invalidates public HTML. Warm the current generation AFTER authentication
+    // so the assertion below isolates the draft operation itself.
+    $beforeDraft=$http('GET',$path);
+    $hit=$http('GET',$path,null,null,$second);
+    check($beforeDraft->getStatusCode()===200&&$hit->headers->get('X-Forum-Cache')==='HIT'&&$hit->getContent()===$beforeDraft->getContent(),'public cache warmed after authentication');
     $theme=$api('PUT','/forum/acp/theme',$draft,$admin);
     $draftHit=$http('GET',$path,null,null,$second);check($draftHit->headers->get('X-Forum-Cache')==='HIT'&&$draftHit->getContent()===$hit->getContent(),'draft theme leaves public cache intact');
     $preview=$http('GET',$path.'?theme_preview=1&scheme=dark&revision='.$theme['revision'],null,$a);

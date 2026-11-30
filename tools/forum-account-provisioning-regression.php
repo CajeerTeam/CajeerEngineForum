@@ -8,9 +8,10 @@ require_once dirname(__DIR__).'/core/Console/NativeCli.php';
 $autoload=dirname(__DIR__).'/vendor/autoload.php';
 if (is_file($autoload)) require_once $autoload;
 
-use CajeerEngine\Database\DatabaseManager;
+use CajeerEngine\Database\{DatabaseManager, MigrationRunner};
 use CajeerEngine\Database\Repository\{AuditLogRepository, RoleRepository, UserRepository};
 use CajeerEngine\Forum\Service\ForumOidcProvisioner;
+use CajeerEngine\Forum\ForumException;
 use CajeerEngine\Identity\OidcStore;
 use CajeerEngine\Integration\SecretVault;
 use CajeerEngine\Runtime\ConfigRepository;
@@ -32,13 +33,10 @@ $cfg->set('database.connections.sqlite.database',':memory:');
 $db=new DatabaseManager($cfg);
 $pdo=$db->connection();
 $pdo->exec('PRAGMA foreign_keys=ON');
-$pdo->exec("CREATE TABLE ce_users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password_hash TEXT NOT NULL, status TEXT NOT NULL, two_factor_enabled INTEGER, two_factor_recovery_codes TEXT, email_verified_at TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-$pdo->exec("CREATE TABLE ce_roles (id TEXT PRIMARY KEY, handle TEXT UNIQUE NOT NULL, name TEXT NOT NULL, permissions TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-$pdo->exec("CREATE TABLE ce_user_roles (user_id TEXT NOT NULL REFERENCES ce_users(id), role_id TEXT NOT NULL REFERENCES ce_roles(id), PRIMARY KEY (user_id, role_id))");
-$pdo->exec("CREATE TABLE ce_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, actor_id TEXT, context TEXT NOT NULL, ip_address TEXT, user_agent TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-foreach (['0036_forum_antispam.sql','0044_forum_community_settings.sql','0061_engine_skif4er_oidc.sql','0062_engine_oidc_account_linking.sql'] as $migration) {
-    $pdo->exec((string)file_get_contents($root.'/migrations/sqlite/'.$migration));
-}
+// Use the complete production schema, not a manually maintained subset.
+$runner=new MigrationRunner($pdo,$root.'/migrations');
+$runner->run('sqlite');
+if (!$runner->verifyApplied('sqlite')['ok']) throw new RuntimeException('Incomplete provisioning test schema');
 $roles=new RoleRepository($db);
 $roles->upsert('forum-member','Участник',['forum:write']);
 $users=new UserRepository($db,$roles);
@@ -53,8 +51,12 @@ $ok=static function (bool $condition,string $label)use(&$count):void {
     if (!$condition) throw new RuntimeException('FAIL '.$label);
     $count++;echo "PASS $label\n";
 };
-$reject=static function (callable $test,string $label)use($ok):void {
-    try { $test(); } catch (Throwable) { $ok(true,$label); return; }
+$reject=static function (callable $test,string $label,int|string $expected)use($ok):void {
+    try { $test(); } catch (Throwable $e) {
+        $matched=is_int($expected)?($e instanceof ForumException && $e->status===$expected):str_contains($e->getMessage(),$expected);
+        if (!$matched) throw new RuntimeException('Unexpected rejection: '.$label,0,$e);
+        $ok(true,$label); return;
+    }
     throw new RuntimeException('FAIL '.$label);
 };
 $claims=static fn (string $sub,string $email):array => ['iss'=>$issuer,'sub'=>$sub,'email'=>$email,'email_verified'=>true,'preferred_username'=>'Новый участник'];
@@ -68,28 +70,31 @@ $ok($store->statusForUser($issuer,$uid)['provisioned']===true,'verified identity
 $ok($service->provision($issuer,$claims('subject-1','NEW@Example.test'),$request)===['user_id'=>$uid,'created'=>false],'same subject is idempotent');
 $ok($pdo->query('SELECT COUNT(*) FROM ce_users')->fetchColumn()==1,'idempotent login did not duplicate users');
 $ok((int)$pdo->query("SELECT COUNT(*) FROM ce_audit_log WHERE event='forum.member.register'")->fetchColumn()===1,'one transactional forum registration event');
-$reject(fn()=>$store->unlink($issuer,$uid),'sole OIDC login cannot be unlinked');
-$reject(fn()=>$service->provision($issuer,$claims('subject-2','new@example.test'),$request),'email collision never auto-links existing user');
+$reject(fn()=>$store->unlink($issuer,$uid),'sole OIDC login cannot be unlinked','Set up a verified local login');
+$reject(fn()=>$service->provision($issuer,$claims('subject-2','new@example.test'),$request),'email collision never auto-links existing user',409);
 $unverified=$claims('subject-3','other@example.test');$unverified['email_verified']=false;
-$reject(fn()=>$service->provision($issuer,$unverified,$request),'unverified email rejected');
+$reject(fn()=>$service->provision($issuer,$unverified,$request),'unverified email rejected',403);
 $badIssuer=$claims('subject-3','other@example.test');$badIssuer['iss']='https://evil.test';
-$reject(fn()=>$service->provision($issuer,$badIssuer,$request),'untrusted issuer rejected');
+$reject(fn()=>$service->provision($issuer,$badIssuer,$request),'untrusted issuer rejected','Untrusted identity issuer');
 $pdo->exec("UPDATE ce_forum_community_settings SET payload='{\"registration_enabled\":false}' WHERE id=1");
-$reject(fn()=>$service->provision($issuer,$claims('subject-4','closed@example.test'),$request),'database registration policy blocks new account');
+$reject(fn()=>$service->provision($issuer,$claims('subject-4','closed@example.test'),$request),'database registration policy blocks new account',403);
 $ok($service->provision($issuer,$claims('subject-1','NEW@Example.test'),$request)['user_id']===$uid,'previously linked account still works when registration closed');
 $pdo->exec("UPDATE ce_forum_community_settings SET payload='{}' WHERE id=1");
 putenv('FORUM_REGISTRATION=false');
-$reject(fn()=>$service->provision($issuer,$claims('subject-5','closed-operator@example.test'),$request),'operator ceiling blocks new account');
+$reject(fn()=>$service->provision($issuer,$claims('subject-5','closed-operator@example.test'),$request),'operator ceiling blocks new account',403);
+
+$ok($service->provision($issuer,$claims('subject-1','NEW@Example.test'),$request)===['user_id'=>$uid,'created'=>false],'operator registration ceiling does not reject linked account');
 putenv('FORUM_REGISTRATION=true');
 $roles->upsert('forum-member','Danger',['*']);
-$reject(fn()=>$service->provision($issuer,$claims('subject-6','privileged@example.test'),$request),'unsafe forum-member role fails closed');
+$reject(fn()=>$service->provision($issuer,$claims('subject-6','privileged@example.test'),$request),'unsafe forum-member role fails closed','Forum member role missing or unsafe');
 $roles->upsert('forum-member','Member',['forum:write']);
 $pdo->exec("CREATE TRIGGER deny_oidc_provision BEFORE INSERT ON ce_oidc_identities WHEN NEW.subject='subject-7' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END");
-$reject(fn()=>$service->provision($issuer,$claims('subject-7','rollback@example.test'),$request),'identity insert failure aborts creation');
+$reject(fn()=>$service->provision($issuer,$claims('subject-7','rollback@example.test'),$request),'identity insert failure aborts creation','simulated failure');
 $ok($users->findByEmail('rollback@example.test')===null,'failed OIDC mapping leaves no orphan user');
 $ok((int)$pdo->query("SELECT COUNT(*) FROM ce_audit_log WHERE event='forum.member.register'")->fetchColumn()===1,'failed mapping leaves no false registration audit');
 putenv('FORUM_SPAM_REGISTRATIONS_HOUR=1');
-$reject(fn()=>$service->provision($issuer,$claims('subject-rate','throttled@example.test'),$request),'registration rate limit rejects further OIDC signups');
+$reject(fn()=>$service->provision($issuer,$claims('subject-rate','throttled@example.test'),$request),'registration rate limit rejects further OIDC signups',429);
+$ok($service->provision($issuer,$claims('subject-1','NEW@Example.test'),$request)===['user_id'=>$uid,'created'=>false],'registration rate limit does not reject linked account');
 putenv('FORUM_SPAM_REGISTRATIONS_HOUR=100');
 $ok($pdo->query('PRAGMA integrity_check')->fetchColumn()==='ok','SQLite integrity check passes');
 $ok(ForumOidcProvisioner::displayName(['preferred_username'=>'  Иван   Петров  '], 'x')==='Иван Петров','display name normalization');

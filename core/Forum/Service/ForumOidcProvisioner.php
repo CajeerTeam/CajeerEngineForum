@@ -50,6 +50,13 @@ final readonly class ForumOidcProvisioner
         }
         $email = mb_strtolower(trim($email), 'UTF-8');
         $name = self::displayName($claims, $subject);
+        // An existing issuer/subject mapping is not a new registration. This
+        // also makes a repeated provisioning callback idempotent while signup
+        // is closed or throttled. OidcLogin still locks/rechecks the mapping
+        // and validates the local account before issuing any session.
+        $existing = $this->store->linkedUser($issuer, $subject);
+        if ($existing !== null) return ['user_id'=>$existing, 'created'=>false];
+
         $tx = new ForumTransaction($this->database, $this->audit, $this->platform);
         if (!ForumCommunitySettings::operatorRegistration()
             || !$tx->settings()->snapshot()['values']['registration_open']) {
