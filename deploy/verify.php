@@ -16,6 +16,7 @@ try {
     }
     if (!in_array($argc,[5,6],true) || ($argc===6 && $argv[5]!=='--installed') || !preg_match('/^(?:\d+\.\d+\.\d+|1\.0\.0-rc\.1)$/D',$argv[4])) throw new RuntimeException('Usage: verify.php ZIP PUBLIC_KEY SHA256 VERSION');
     $signature=\CajeerEngine\Update\ReleaseSignature::verify($argv[1],$argv[1].'.sig',$argv[2],$argv[3]);
+    \CajeerEngine\Update\ReleaseTrust::identity($signature,$argv[4],'dist');
     $zip=new PharData($argv[1]);
     $name='cajeerengine/release-manifest.json';
     if (!isset($zip[$name]) || $zip[$name]->getSize()>16*1024*1024) throw new RuntimeException('Missing or oversized release manifest');
