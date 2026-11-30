@@ -107,9 +107,16 @@ try {
     reject(fn()=>$ledger->run('test/sample','0003_next.php',hash('sha256','three'),static fn()=>null,$context), 'interrupted non-transactional migration blocks automatic continuation');
 
     $package = $tmp . '/plugins/sample'; mkdir($tmp . '/plugins'); mkdir($package); mkdir($package.'/assets');
-    file_put_contents($package.'/cajeer.extension.json',json_encode(['name'=>'test/sample','type'=>'plugin','version'=>'1.0.0','engine'=>'*','forum'=>'>=1.0.0 <1.1.0'],JSON_THROW_ON_ERROR));
+    $fixture=['name'=>'test/sample','type'=>'plugin','version'=>'1.0.0','engine'=>'*','forum'=>'=0.0.0'];
+    file_put_contents($package.'/cajeer.extension.json',json_encode($fixture,JSON_THROW_ON_ERROR));
     file_put_contents($package.'/assets/app.js','console.log("old");');
     $registry = new ExtensionRegistry($tmp,new ConfigRepository($tmp));
+    reject(fn()=>$registry->install('plugins/sample'), 'incompatible Forum extension rejected');
+    verify(($registry->findInstalled('test/sample')['installed']??null)===false, 'rejected extension not installed');
+    // This fixture tests asset publication, not support for a historical Forum release.
+    // Bind it to the actual edition under test, retaining the negative compatibility case above.
+    $fixture['forum']='='.(new \CajeerEngine\Forum\ForumVersion($tmp))->current();
+    file_put_contents($package.'/cajeer.extension.json',json_encode($fixture,JSON_THROW_ON_ERROR));
     $registry->install('plugins/sample');
     $runtime = new ExtensionRuntime($tmp,$registry,new ServiceContainer(),new ConfigRepository($tmp),new EventDispatcher(),new RuntimeLogger($tmp));
     $runtime->publishAssets('test/sample');

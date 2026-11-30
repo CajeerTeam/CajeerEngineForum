@@ -28,8 +28,21 @@ try{
     (new MigrationRunner($db->connection(),$root.'/migrations'))->run($driver);
     $roles=new RoleRepository($db);$roles->seedDefaults();(new UserRepository($db,$roles,new PasswordHasher($cfg)))->createAdmin('admin@example.test','Admin','AdminPass12345');
     $app=Application::boot($root);$second=Application::boot($root);
-    $http=function(string $method,string $path,?array $data=null,?string $token=null,?Application $server=null)use($app){$headers=['CONTENT_TYPE'=>'application/json','REMOTE_ADDR'=>'127.0.0.1'];if($token)$headers['HTTP_AUTHORIZATION']='Bearer '.$token;return ($server??$app)->handle(Request::create('https://forum.test'.$path,$method,[],[],[],$headers,$data===null?null:json_encode($data,JSON_THROW_ON_ERROR)));};
-    $api=function(string $method,string $path,?array $data=null,?string $token=null,int $status=200,?Application $server=null)use($http){$res=$http($method,'/api/v1'.$path,$data,$token,$server);check($res->getStatusCode()===$status,"$method $path status $status: ".substr((string)$res->getContent(),0,200));return json_decode((string)$res->getContent(),true,512,JSON_THROW_ON_ERROR)['data']??[];};
+    // Keep bearer and browser sessions distinct: privileged writes must use a real
+    // password-confirmed cookie session, including CSRF, just as the ACP does.
+    $http=function(string $method,string $path,?array $data=null,string|array|null $token=null,?Application $server=null,array $extra=[])use($app){
+        $headers=['CONTENT_TYPE'=>'application/json','REMOTE_ADDR'=>'127.0.0.1']+$extra;
+        $cookies=[];
+        if(is_array($token)){$cookies['ce_session']=$token['cookie'];$headers['HTTP_X_CSRF_TOKEN']=$token['csrf'];}
+        elseif($token!==null)$headers['HTTP_AUTHORIZATION']='Bearer '.$token;
+        return ($server??$app)->handle(Request::create('https://forum.test'.$path,$method,[],$cookies,[],$headers,$data===null?null:json_encode($data,JSON_THROW_ON_ERROR)));
+    };
+    $api=function(string $method,string $path,?array $data=null,string|array|null $token=null,int $status=200,?Application $server=null)use($http){
+        $res=$http($method,'/api/v1'.$path,$data,$token,$server);
+        // Never log response bodies containing access tokens or CSRF secrets.
+        check($res->getStatusCode()===$status,"$method $path expected $status, got ".$res->getStatusCode());
+        return json_decode((string)$res->getContent(),true,512,JSON_THROW_ON_ERROR)['data']??[];
+    };
     $board=$api('GET','/forum')['boards'][0]['id'];
     $member=$api('POST','/forum/register',['name'=>'Member','email'=>'member@example.test','password'=>'MemberPass12345'],null,201)['id'];
     $other=$api('POST','/forum/register',['name'=>'Other','email'=>'other@example.test','password'=>'OtherPass12345'],null,201)['id'];
@@ -48,14 +61,30 @@ try{
     check($second->handle($emptyGatewayHeader)->headers->get('X-Forum-Cache')==='HIT','empty FastCGI Authorization does not bypass anonymous cache');
     // Draft saves do not invalidate public HTML; activation does across instances.
     $theme=$api('GET','/forum/acp?view=themes',null,$a);$design=$theme['presets']['ocean'];
-    $theme=$api('PUT','/forum/acp/theme',['revision'=>$theme['revision'],'action'=>'draft','design'=>$design],$a);
+    $draft=['revision'=>$theme['revision'],'action'=>'draft','design'=>$design];
+    $denied=$http('PUT','/api/v1/forum/acp/theme',$draft,$a);
+    check($denied->getStatusCode()===403&&(json_decode((string)$denied->getContent(),true)['error']['code']??null)==='step_up_required','bearer token cannot bypass ACP step-up');
+    $response=$http('POST','/api/v1/auth/login',['email'=>'admin@example.test','password'=>'AdminPass12345'],null,null,['HTTP_X_CAJEER_BROWSER'=>'1']);
+    check($response->getStatusCode()===201,'administrator browser login');
+    $session=json_decode((string)$response->getContent(),true,512,JSON_THROW_ON_ERROR)['data'];
+    $cookie=null;
+    foreach($response->headers->getCookies() as $issued)if($issued->getName()==='ce_session')$cookie=$issued->getValue();
+    check(is_string($cookie)&&$cookie!==''&&is_string($session['csrf_token']??null)&&$session['csrf_token']!==''&&!isset($session['access_token']),'browser session and CSRF issued without exposing bearer token');
+    $admin=['cookie'=>$cookie,'csrf'=>$session['csrf_token']];
+    $denied=$http('PUT','/api/v1/forum/acp/theme',$draft,['cookie'=>$cookie,'csrf'=>'']);
+    check($denied->getStatusCode()===403&&(json_decode((string)$denied->getContent(),true)['error']['code']??null)==='csrf_failed','browser write without CSRF rejected');
+    $denied=$http('PUT','/api/v1/forum/acp/theme',$draft,$admin);
+    check($denied->getStatusCode()===403&&(json_decode((string)$denied->getContent(),true)['error']['code']??null)==='step_up_required','unconfirmed browser session cannot change theme');
+    check(($api('POST','/auth/assurance/confirm',['password'=>'AdminPass12345','two_factor_code'=>''],$admin)['fresh']??false)===true,'real administrator step-up confirmed');
+    check($api('GET','/forum/acp?view=themes',null,$a)['revision']===$theme['revision'],'rejected writes did not change theme revision');
+    $theme=$api('PUT','/forum/acp/theme',$draft,$admin);
     $draftHit=$http('GET',$path,null,null,$second);check($draftHit->headers->get('X-Forum-Cache')==='HIT'&&$draftHit->getContent()===$hit->getContent(),'draft theme leaves public cache intact');
     $preview=$http('GET',$path.'?theme_preview=1&scheme=dark&revision='.$theme['revision'],null,$a);
     check($preview->headers->get('X-Forum-Cache')===null&&str_contains((string)$preview->getContent(),'--bg:#081b23'),'preview bypasses Redis');
-    $theme=$api('PUT','/forum/acp/theme',['revision'=>$theme['revision'],'action'=>'activate'],$a);
+    $theme=$api('PUT','/forum/acp/theme',['revision'=>$theme['revision'],'action'=>'activate'],$admin);
     $themed=$http('GET',$path,null,null,$second);check($themed->headers->get('X-Forum-Cache')==='MISS'&&str_contains((string)$themed->getContent(),'--bg:#081b23'),'activation changes shared HTML cache identity');
     check($http('GET',$path)->headers->get('X-Forum-Cache')==='HIT','new theme cache shared');
-    $theme=$api('PUT','/forum/acp/theme',['revision'=>$theme['revision'],'action'=>'restore','index'=>0],$a);
+    $theme=$api('PUT','/forum/acp/theme',['revision'=>$theme['revision'],'action'=>'restore','index'=>0],$admin);
     check($http('GET',$path,null,null,$second)->getContent()===$hit->getContent(),'restore returns original HTML representation');
     $first=$http('GET','/api/v1'.$path);$hit=$http('GET','/api/v1'.$path,null,null,$second);check($first->headers->get('X-Forum-Cache')==='MISS'&&$hit->headers->get('X-Forum-Cache')==='HIT'&&$first->getContent()===$hit->getContent(),'API shared cache preserves JSON bytes');
     $cursor=$http('GET','/forum/latest');$numbered=$http('GET','/forum/latest?page=1');
@@ -76,15 +105,15 @@ try{
     check($after['unread']>$before['unread']&&$otherCount['unread']!==$after['unread'],'notification dispatch invalidates per-user counts');
     $api('POST','/forum/notifications/read',['all'=>true],$m);check($api('GET','/forum/notifications?count_only=1',null,$m)['unread']===0,'mark read invalidates count');
     $http('GET',$path);$http('GET',$path);$acl=$api('GET',"/forum/boards/$board/permissions",null,$a);
-    $api('PUT',"/forum/boards/$board/permissions",['visibility'=>'private','rules'=>[],'revision'=>$acl['revision']],$a);
+    $api('PUT',"/forum/boards/$board/permissions",['visibility'=>'private','rules'=>[],'revision'=>$acl['revision']],$admin);
     $hidden=$http('GET',$path,null,null,$second);check($hidden->getStatusCode()===404&&!str_contains((string)$hidden->getContent(),'Edited marker'),'ACL revocation cannot leak through warm cache');
     check($http('GET',$path,null,$a)->getStatusCode()===200,'authorized administrator still reads private thread');
     check(!in_array($t,$publicSearch(),true)&&!str_contains($sitemap(),$t)&&!str_contains($rss(),$t)&&$api('GET','/forum/search?q=Redis&discover=suggest')===[],'revoked ACL excludes search, discovery, sitemap and RSS');
-    $acl=$api('GET',"/forum/boards/$board/permissions",null,$a);$api('PUT',"/forum/boards/$board/permissions",['visibility'=>'public','rules'=>[],'revision'=>$acl['revision']],$a);
+    $acl=$api('GET',"/forum/boards/$board/permissions",null,$admin);$api('PUT',"/forum/boards/$board/permissions",['visibility'=>'public','rules'=>[],'revision'=>$acl['revision']],$admin);
     check(in_array($t,$publicSearch(),true)&&str_contains($sitemap(),$t)&&$http('GET',$path)->getStatusCode()===200,'restored ACL reopens all public surfaces');
-    $http('GET',$path);$deletion=$api('POST','/forum/recycle-bin/thread/'.$t,['action'=>'delete','reason'=>'Stable lifecycle test'],$a)['deletion_id'];
+    $http('GET',$path);$deletion=$api('POST','/forum/recycle-bin/thread/'.$t,['action'=>'delete','reason'=>'Stable lifecycle test'],$admin)['deletion_id'];
     check($http('GET',$path,null,null,$second)->getStatusCode()===404&&!in_array($t,$publicSearch(),true)&&!str_contains($sitemap(),$t)&&!str_contains($rss(),$t),'soft delete excludes warm HTML, search and feeds');
-    $api('POST','/forum/recycle-bin/thread/'.$t,['action'=>'restore','deletion_id'=>$deletion],$a);
+    $api('POST','/forum/recycle-bin/thread/'.$t,['action'=>'restore','deletion_id'=>$deletion],$admin);
     check($http('GET',$path,null,null,$second)->getStatusCode()===200&&in_array($t,$publicSearch(),true)&&str_contains($sitemap(),$t),'restored discussion returns across public surfaces');
     putenv('RATE_LIMIT_DRIVER=redis');$l1=new RateLimiter($tmp);$l2=new RateLimiter($tmp);check($l1->hit('test','peer',2,60)['allowed']&&$l2->hit('test','peer',2,60)['allowed']&&!$l1->hit('test','peer',2,60)['allowed'],'Redis rate budget shared across connections');putenv('RATE_LIMIT_DRIVER=file');
     // Simulate loss of Redis connectivity without touching the CI service.

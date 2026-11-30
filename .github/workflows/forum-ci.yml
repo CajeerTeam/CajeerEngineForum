@@ -197,6 +197,7 @@ jobs:
       - run: php tools/forum-account-provisioning-regression.php --require-db
       - run: node tools/forum-account-provisioning-browser-regression.mjs
       - run: python tools/unified-sessions-sqlite-regression.py
+      - run: python tools/assurance-sqlite-regression.py
       - run: php tools/unified-sessions-regression.php --require-db
       - run: php tools/identity-session-acceptance-integration.php --require-db
       - run: node tools/forum-unified-sessions-browser-regression.mjs
