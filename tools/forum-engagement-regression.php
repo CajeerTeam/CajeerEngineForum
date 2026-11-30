@@ -80,7 +80,27 @@ $cohort=array_column($grouped['cohorts'],null,'date')['2026-11-10'];
 $check($cohort['registrations']===6 && !$cohort['suppressed'],'sufficient cohort reports actual registration count');
 $check($cohort['first_contribution']===6 && $cohort['second_contribution']===6,'multiple same-day posts counted as sequential funnel steps');
 $check($cohort['d1']===6,'grouped daily posts count each author once for D+1');
-$check($grouped['summary']['topics']===7 && $grouped['summary']['replies']===17,'database pre-aggregation preserves full post totals');
+// The cohort activity on Nov 10–11 is outside the Nov 17–23 report window.
+foreach(['contributions','topics','replies','contributors','active_member_days'] as $metric){
+    $check($grouped['summary'][$metric]===$report['summary'][$metric],'historical cohort activity does not change weekly '.$metric);
+}
+$check($grouped['summary']['previous_or_current_week_contributors']===
+    $report['summary']['previous_or_current_week_contributors']+5,'previous-week activity remains visible in two-week comparison');
 $report90=(new ForumEngagementAnalytics($db))->get(90,strtotime('2026-11-23 12:00:00 UTC'));
 $check(count($report90['daily'])===90 && count($report90['cohorts'])===90,'complete 90-day arrays');
+$check($report90['summary']['contributions']===28 && $report90['summary']['topics']===9
+    && $report90['summary']['replies']===19,'90-day window includes historical cohort activity');
+// Add grouped activity inside the requested week, independently of the earlier cohort.
+for($i=0;$i<5;$i++){
+    $id='batch'.$i;
+    foreach([1,2,3] as $ordinal){
+        $insert->execute(['weekly-post-'.$i.'-'.$ordinal,$id,'2026-11-22 16:00:00',$ordinal]);
+    }
+}
+$weekly=(new ForumEngagementAnalytics($db))->get(7,strtotime('2026-11-23 12:00:00 UTC'));
+$check($weekly['summary']['contributions']===24 && $weekly['summary']['topics']===7
+    && $weekly['summary']['replies']===17,'database pre-aggregation preserves full in-window post totals');
+$day=array_column($weekly['daily'],null,'date')['2026-11-22'];
+$check($day['contributors']===9 && $day['contributions']===19 && $day['topics']===6
+    && $day['replies']===13,'same-day grouping preserves post totals and unique contributors');
 echo "Forum engagement: {$ok} PASS\n";

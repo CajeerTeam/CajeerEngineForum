@@ -33,3 +33,20 @@ for n in range(10):
 merged=db.execute('SELECT p.author_id,SUBSTR(p.created_at,1,10),COUNT(*),SUM(CASE WHEN p.ordinal=1 THEN 1 ELSE 0 END) FROM ce_forum_live_posts p JOIN ce_users u ON u.id=p.author_id WHERE p.created_at>=? AND p.created_at<? AND '+membership+' GROUP BY p.author_id,SUBSTR(p.created_at,1,10) ORDER BY 2,1',('2026-08-26','2026-11-24')).fetchall()
 assert len(merged)==len(posts) and any(r[0]=='0' and r[1]=='2026-11-11' and r[2]==11 and r[3]==0 for r in merged)
 print('PASS 0083 indexes, approved roles, bounded author/day SQL, stable order and ten-to-one grouping')
+
+# Historical cohort events count toward long-range activity, not the current week.
+# Grouped counts must preserve every retained post and distinguish topics/replies.
+def totals(rows, start, end):
+    selected=[r for r in rows if start <= r[1] < end]
+    return (len({r[0] for r in selected}),sum(r[2] for r in selected),
+            sum(r[3] for r in selected),sum(r[2]-r[3] for r in selected))
+assert totals(posts,'2026-11-17','2026-11-24') == (1,1,1,0)
+assert totals(merged,'2026-11-17','2026-11-24') == (1,1,1,0)
+assert totals(merged,'2026-08-26','2026-11-24') == (3,14,2,12)
+for n,ordinal in enumerate([1,2,3]):
+    db.execute('INSERT INTO ce_forum_posts(id,author_id,created_at,ordinal) VALUES(?,?,?,?)',
+               (f'weekly-{n}','0','2026-11-22 16:00:00',ordinal))
+weekly=db.execute('SELECT p.author_id,SUBSTR(p.created_at,1,10),COUNT(*),SUM(CASE WHEN p.ordinal=1 THEN 1 ELSE 0 END) FROM ce_forum_live_posts p JOIN ce_users u ON u.id=p.author_id WHERE p.created_at>=? AND p.created_at<? AND '+membership+' GROUP BY p.author_id,SUBSTR(p.created_at,1,10) ORDER BY 2,1',('2026-08-26','2026-11-24')).fetchall()
+assert totals(weekly,'2026-11-17','2026-11-24') == (2,4,2,2)
+assert totals(weekly,'2026-08-26','2026-11-24') == (3,17,3,14)
+print('PASS weekly/90-day isolation and in-window grouped contribution totals')
