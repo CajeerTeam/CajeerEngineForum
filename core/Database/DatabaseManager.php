@@ -106,7 +106,7 @@ final class DatabaseManager
         } catch (Throwable $e) {
             // Never replay a transaction: a lost COMMIT response may mean it committed.
             if ($this->pdo !== $pdo && $e instanceof DatabaseUnavailable) throw $e;
-            if (self::connectionLost($e)) {
+            if ($e instanceof \PDOException && DatabaseUnavailable::causedBy($e)) {
                 $this->disconnect();
                 throw new DatabaseUnavailable('Database connection lost during transaction',0,$e);
             }
@@ -119,17 +119,6 @@ final class DatabaseManager
             }
             throw $e;
         }finally{--$this->transactionDepth;\CajeerEngine\Observability\TraceScope::leave($previousTrace);$duration=(hrtime(true)-$start)/1e9;(new \CajeerEngine\Observability\Metrics($this->config->rootPath()))->buffered('database','transaction',$outcome,$duration);(new \CajeerEngine\Observability\TraceExporter($this->config->rootPath()))->record($trace,'database','transaction',$wall,$duration,$outcome==='success');}
-    }
-
-    private static function connectionLost(Throwable $e): bool
-    {
-        if (!$e instanceof \PDOException) return false;
-        $state=(string)($e->errorInfo[0]??$e->getCode());
-        if (str_starts_with($state,'08')||in_array($state,['57P01','57P02','57P03'],true)) return true;
-        $native=(int)($e->errorInfo[1]??0);
-        if ($state==='HY000'&&in_array($native,[2006,2013,2055],true)) return true;
-        // pdo_pgsql may report a libpq transport failure as HY000/7.
-        return $state==='HY000'&&$native===7&&preg_match('/terminating connection due to administrator command|server closed the connection unexpectedly|no connection to the server|connection (?:is )?(?:lost|closed)|SSL connection has been closed unexpectedly/i',$e->getMessage())===1;
     }
 
     private static function rollbackTransaction(PDO $pdo, ?string $savepoint, bool $sqliteImmediate): void
