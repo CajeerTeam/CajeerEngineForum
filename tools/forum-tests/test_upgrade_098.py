@@ -12,6 +12,64 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from release_acceptance import verify_release_sequence, chain_receipt, enable_legacy_pgsql_fts_compat
 
 class UpgradeChainRegression(unittest.TestCase):
+    def test_acceptance_preserves_bearer_and_uses_assured_cookie_for_mutation(self):
+        from unittest.mock import patch
+        from release_acceptance import Client, AcceptanceActor, NetworkClient
+        from run import AssuredSession
+        actor=AcceptanceActor('original-token','test@example.test','test-password')
+        browser=AssuredSession('ce_session=browser-token','csrf')
+        client=Client('http://127.0.0.1:1234')
+        with patch.object(client,'requires_assurance',return_value=True), \
+             patch.object(client,'assured_actor',return_value=browser) as assure, \
+             patch.object(NetworkClient,'request',return_value=({'data':{}},{})) as send:
+            client.request('GET','/auth/me',token=actor)
+            self.assertIs(send.call_args.args[4],actor)
+            assure.assert_not_called()
+            client.request('POST','/users',201,{'name':'user'},token=actor)
+            self.assertIs(send.call_args.args[4],browser)
+            assure.assert_called_once_with(actor)
+            # Plain bearer tests are never silently upgraded.
+            client.request('POST','/users',403,{},token='machine-token')
+            self.assertEqual(send.call_args.args[4],'machine-token')
+            self.assertEqual(assure.call_count,1)
+            send.side_effect=AssertionError('POST /users: expected 201, got 403')
+            with self.assertRaisesRegex(AssertionError,'got 403'):
+                client.request('POST','/users',201,{},token=actor)
+            self.assertEqual(send.call_count,4)  # No replay of a failed business operation.
+        with patch.object(client,'requires_assurance',return_value=False), \
+             patch.object(client,'assured_actor') as assure, patch.object(NetworkClient,'request') as send:
+            client.request('POST','/users',201,{},token=actor)
+            self.assertIs(send.call_args.args[4],actor); assure.assert_not_called()
+
+    def test_acceptance_refreshes_expired_assurance_and_reauthenticates_after_restore(self):
+        from unittest.mock import patch, Mock
+        from release_acceptance import Client, AcceptanceActor
+        from run import AssuredSession
+        actor=AcceptanceActor('original-token','test@example.test','test-password')
+        client=Client('http://127.0.0.1:1234')
+        first=AssuredSession('ce_session=first','csrf1'); second=AssuredSession('ce_session=second','csrf2')
+        probe=Mock(); probe.assured_login.return_value=first
+        with patch('release_acceptance.NetworkClient',return_value=probe):
+            self.assertIs(client.assured_actor(actor),first)
+            self.assertIs(client.assured_actor(actor),first)
+            probe.assured_login.assert_called_once_with(actor.email,actor.password)
+            probe.call.assert_not_called()
+            actor.checked.clear()
+            probe.call.side_effect=[{'fresh':False},{'fresh':True}]
+            self.assertIs(client.assured_actor(actor),first)
+            self.assertEqual(probe.call.call_args.args[:3],('POST','/auth/assurance/confirm',200))
+            self.assertIs(probe.call.call_args.kwargs['token'],first)
+            actor.checked.clear()
+            probe.call.side_effect=AssertionError('GET /auth/assurance: expected 200, got 401')
+            probe.assured_login.return_value=second
+            self.assertIs(client.assured_actor(actor),second)
+            self.assertEqual(str(actor),'original-token')
+            actor.checked.clear()
+            probe.call.side_effect=AssertionError('GET /auth/assurance: expected 200, got 503')
+            with self.assertRaisesRegex(AssertionError,'got 503'):
+                client.assured_actor(actor)
+            self.assertEqual(probe.assured_login.call_count,2)
+
     def test_supported_chronological_versions(self):
         verify_release_sequence(['0.8.7','0.9.2','0.9.8','0.9.9','1.0.0'])
 

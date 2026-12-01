@@ -186,6 +186,8 @@ final class UpdateManager
                 // Recheck host trust/revocation and expiry after potentially lengthy backup rehearsal.
                 $fresh=ReleaseTrust::configured($this->rootPath)->verify($v['sha256'],$dir.'/package.zip.sig',$v['version'],$v['mode']);
                 if ($fresh['key_id']!==$v['key_id']) throw new \RuntimeException('Release signer changed during update');
+                // Resolve the installed updater's verifier before replacing executable files.
+                if (!class_exists(\CajeerEngine\Release\InstalledReleaseManifest::class)) throw new \RuntimeException('Installed manifest verifier unavailable');
                 $journal['state']='applying'; $journal['mutation_started']=true; $this->journal($journal);
                 foreach ($plan['files'] as $relative) {
                     $dest=OperationFiles::path($this->rootPath,$relative);
@@ -194,7 +196,8 @@ final class UpdateManager
                     if (!hash_equals($v['manifest']['checksums'][$relative],OperationFiles::hash($dest))) throw new \RuntimeException('Post-copy checksum mismatch');
                 }
                 foreach ($plan['removed_files'] as $relative) OperationFiles::remove(OperationFiles::path($this->rootPath,$relative));
-                OperationFiles::json($this->rootPath.'/release-manifest.json',$v['manifest'],0644);
+                // Persist authenticated bytes, not the planning manifest augmented with compatibility policy.
+                \CajeerEngine\Release\InstalledReleaseManifest::publish($this->rootPath,$dir.'/package.zip',$v['sha256']);
                 $journal['state']='migrating'; $this->journal($journal);
                 $this->clearCaches(); $this->postCheck(true);
                 if ($lifecycle!==null) {

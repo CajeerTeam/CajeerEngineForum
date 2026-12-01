@@ -52,6 +52,47 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(baseline, 'missing')
             self.assertEqual(observed, 'loaded')
 
+    def test_signed_manifest_identity_after_legacy_update(self):
+        import hashlib, json, shutil, subprocess, zipfile
+        if not shutil.which('php'):
+            self.skipTest('PHP unavailable')
+        site = self.root/'live'; site.mkdir()
+        release = {'edition':'forum','edition_version':'1.6.0', 'upgrade_compatibility':{'min_from':'1.5.11'}}
+        contents = {'release.json':json.dumps(release).encode(), 'VERSION':b'2.1.0\n'}
+        for path, data in contents.items(): (site/path).write_bytes(data)
+        manifest = {'edition':'forum','mode':'dist','version':'1.6.0',
+                    'checksums':{path:hashlib.sha256(data).hexdigest() for path,data in contents.items()}}
+        raw = (json.dumps(manifest, indent=3)+'\n').encode()
+        archive = self.root/'release.zip'
+        with zipfile.ZipFile(archive,'w') as package:
+            for path, data in contents.items(): package.writestr('cajeerengine/'+path,data)
+            package.writestr('cajeerengine/release-manifest.json',raw)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        live = site/'release-manifest.json'
+        php = r'''require $argv[1]."/core/Update/OperationFiles.php";
+require $argv[1]."/core/Release/ReleaseFilePolicy.php";
+require $argv[1]."/core/Release/InstalledReleaseManifest.php";
+try { CajeerEngine\Release\InstalledReleaseManifest::publish($argv[2],$argv[3],$argv[4],$argv[5]==="legacy"); }
+catch (Throwable $e) { fwrite(STDERR,$e->getMessage()); exit(1); }'''
+        def publish(mode='legacy',sha=digest):
+            return subprocess.run(['php','-r',php,str(u.ROOT),str(site),str(archive),sha,mode],capture_output=True,text=True)
+        enriched = manifest | {'upgrade_compatibility':release['upgrade_compatibility']}
+        live.write_text(json.dumps(enriched)); result=publish()
+        self.assertEqual(result.returncode,0,result.stderr); self.assertEqual(live.read_bytes(),raw)
+        # Current updater replaces the predecessor manifest with the exact bytes.
+        live.write_text('{}'); result=publish('current')
+        self.assertEqual(result.returncode,0,result.stderr); self.assertEqual(live.read_bytes(),raw)
+        # Other metadata or a changed compatibility policy cannot be normalized.
+        for bad in (enriched|{'unknown':True}, manifest|{'upgrade_compatibility':{'min_from':'0.0.1'}}):
+            live.write_text(json.dumps(bad)); before=live.read_bytes()
+            self.assertNotEqual(publish().returncode,0); self.assertEqual(live.read_bytes(),before)
+        live.write_text(json.dumps(enriched)); before=live.read_bytes()
+        self.assertNotEqual(publish(sha='0'*64).returncode,0); self.assertEqual(live.read_bytes(),before)
+        (site/'VERSION').write_text('tampered')
+        self.assertNotEqual(publish().returncode,0); self.assertEqual(live.read_bytes(),before)
+        (site/'VERSION').unlink()
+        self.assertNotEqual(publish().returncode,0); self.assertEqual(live.read_bytes(),before)
+
     def test_project_lock_across_journals(self):
         with u.project_lock("forum",self.root):
             with self.assertRaises(BlockingIOError):

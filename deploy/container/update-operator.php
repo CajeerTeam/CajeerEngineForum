@@ -90,6 +90,13 @@ try {
         if($target==='1.0.0-rc.1')putenv('UPDATE_CHANNEL=rc'); // Only the explicit signed RC operator target.
         cli('update:apply','--package='.$package,'--sha256='.$sha,'--version='.$target);
         identity($target);
+        // The immutable predecessor may have persisted its enriched planning
+        // manifest. Repair only that known representation after verifying all
+        // installed checksums against the already approved signed target bytes.
+        $canonicalizer='/opt/ce-update/InstalledReleaseManifest.php';
+        if(!is_file($canonicalizer)||is_link($canonicalizer))throw new RuntimeException('Trusted manifest canonicalizer unavailable');
+        require_once $canonicalizer;
+        \CajeerEngine\Release\InstalledReleaseManifest::publish($root,$package,$sha,true);
         echo "Container code and database updated; traffic remains stopped\n"; exit(0);
     }
     if($mode==='recover') {

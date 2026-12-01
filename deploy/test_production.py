@@ -307,9 +307,9 @@ class Safety(unittest.TestCase):
         root=Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as tmp:
             d=Path(tmp); secret=d/'sign.key'; public=d/'sign.pub'; package=d/'candidate.zip'
-            code=r'require $argv[1]."/core/Update/OperationFiles.php"; require $argv[1]."/core/Update/ReleaseSignature.php"; \CajeerEngine\Update\ReleaseSignature::generate($argv[2],$argv[3]);'
+            code=r'require $argv[1]."/core/Update/OperationFiles.php"; require $argv[1]."/core/Update/ReleaseTrust.php"; require $argv[1]."/core/Update/ReleaseSignature.php"; \CajeerEngine\Update\ReleaseSignature::generate($argv[2],$argv[3]);'
             subprocess.run(['php','-r',code,str(root),str(secret),str(public)],check=True)
-            sign=r'require $argv[1]."/core/Update/OperationFiles.php"; require $argv[1]."/core/Update/ReleaseSignature.php"; \CajeerEngine\Update\ReleaseSignature::sign($argv[2],$argv[3]);'
+            sign=r'require $argv[1]."/core/Update/OperationFiles.php"; require $argv[1]."/core/Update/ReleaseTrust.php"; require $argv[1]."/core/Update/ReleaseSignature.php"; \CajeerEngine\Update\ReleaseSignature::sign($argv[2],$argv[3]);'
             for edition,mode in [('cms','dist'),('forum','source')]:
                 with zipfile.ZipFile(package,'w') as z:
                     z.writestr('cajeerengine/release-manifest.json',json.dumps({'edition':edition,'mode':mode,'version':'0.8.1','upstream_version':'1.3.0'}))

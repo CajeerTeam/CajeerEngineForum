@@ -164,6 +164,7 @@ class Deployment:
                            (ROOT/'core/Release/ReleaseFilePolicy.php','/opt/ce-update/ReleaseFilePolicy.php'),
                            (ROOT/'core/Release/ReleaseDependencyInventory.php','/opt/ce-update/ReleaseDependencyInventory.php'),
                            (ROOT/'core/Release/ReleaseArtifactVerifier.php','/opt/ce-update/ReleaseArtifactVerifier.php'),
+                           (ROOT/'core/Release/InstalledReleaseManifest.php','/opt/ce-update/InstalledReleaseManifest.php'),
                            (ROOT/'core/Forum/Service/ForumSearchMaintenance.php','/opt/ce-update/ForumSearchMaintenance.php')])
         # Preload only in the one-shot update/recovery child PHP processes.
         # No filesystem modifications to the historical signed installation.

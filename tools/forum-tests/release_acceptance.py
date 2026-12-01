@@ -2,6 +2,7 @@
 """Physical dist acceptance. Uses disposable local databases only; no production secrets."""
 import argparse
 import base64
+from datetime import datetime
 from contextlib import contextmanager
 import json
 import os
@@ -17,7 +18,80 @@ import urllib.error
 import urllib.request
 import zipfile
 
-from run import ROOT, HERE, Client, ADMIN, ADMIN_PASSWORD, PASSWORD, unique_email, mail_link, profile_png
+from run import ROOT, HERE, Client as NetworkClient, ADMIN, ADMIN_PASSWORD, PASSWORD, unique_email, mail_link, profile_png
+
+
+_HTTP_PHASES = {}
+
+
+class AcceptanceActor(str):
+    """Keep the original bearer for continuity checks; use real browser assurance for writes."""
+    def __new__(cls, bearer, email, password):
+        actor = super().__new__(cls, bearer)
+        actor.email, actor.password = email, password
+        actor.sessions = {}
+        actor.checked = {}
+        return actor
+
+
+class Client(NetworkClient):
+    """Only disposable release acceptance actors opt into browser step-up.
+
+    Never turn an unexpected mutation 403 into a retry or treat it as success.
+    Old releases predating step-up still exercise their own bearer API.
+    Reads and downloads keep using the original token across restore/rollback.
+    """
+    def actor_login(self, email, password=PASSWORD):
+        bearer = self.login(email, password)[0]['data']['access_token']
+        return AcceptanceActor(bearer, email, password)
+
+    def requires_assurance(self):
+        if not hasattr(self, '_assurance_required'):
+            with self.opener.open(self.base + '/api/v1/health', timeout=20) as response:
+                version = json.load(response)['edition_version']
+            if not re.fullmatch(r'\d+\.\d+\.\d+(?:-rc\.\d+)?', version):
+                raise AssertionError('Invalid Forum Edition for acceptance authentication')
+            self._assurance_required = tuple(map(int, version.split('-')[0].split('.'))) >= (1, 0, 8)
+        return self._assurance_required
+
+    def assured_actor(self, actor):
+        # A new disposable host gets its own cookie. A rollback may have removed
+        # a browser session created after the snapshot, so check the session on
+        # a separate read before attempting the business operation.
+        session = actor.sessions.get(self.base)
+        phase = _HTTP_PHASES.get(self.base)
+        now = time.monotonic()
+        checked = actor.checked.get(self.base)
+        if session is not None and checked is not None and checked[0] is phase and now < checked[1]:
+            return session
+        probe = NetworkClient(self.base)
+        if session is not None:
+            try:
+                status = probe.call('GET', '/auth/assurance', token=session)
+            except AssertionError as error:
+                if str(error) != 'GET /auth/assurance: expected 200, got 401':
+                    raise
+                session = None
+            else:
+                # Refresh before expiry, not after a rejected business request.
+                expires = datetime.fromisoformat(status['expires_at']).timestamp() if status['fresh'] else 0
+                if expires < time.time() + 30:
+                    result = probe.call('POST', '/auth/assurance/confirm', 200,
+                        {'password': actor.password, 'two_factor_code': ''}, token=session)
+                    require(result['fresh'], 'Acceptance step-up did not become fresh')
+        if session is None:
+            session = probe.assured_login(actor.email, actor.password)
+            actor.sessions[self.base] = session
+        # Assurance TTL is at least 60 seconds; bound cached status checks to 20.
+        # Avoid exhausting the separate authentication request quota.
+        actor.checked[self.base] = (phase, now + 20)
+        return session
+
+    def request(self, method, path, status=200, body=None, token=None, headers=None, raw=None):
+        if (isinstance(token, AcceptanceActor) and method not in ('GET', 'HEAD', 'OPTIONS')
+                and self.requires_assurance()):
+            token = self.assured_actor(token)
+        return super().request(method, path, status, body, token, headers, raw)
 
 
 def require(condition, message):
@@ -227,8 +301,10 @@ echo json_encode(['exception'=>get_class($e),'file'=>$relative,'line'=>$e->getLi
                 (report / (label + '-readiness.json')).write_text(
                     json.dumps(last_status, indent=2, sort_keys=True) + '\n')
                 raise RuntimeError('Physical dist HTTP readiness failed: '+json.dumps(last_status, sort_keys=True)[:1500])
+            _HTTP_PHASES[base] = object()
             yield base
         finally:
+            _HTTP_PHASES.pop(base, None)
             proc.terminate()
             try:
                 proc.wait(timeout=10)
@@ -264,7 +340,7 @@ def install(site, env, report, label, port, driver):
 def seed(base):
     c = Client(base)
     c.call('POST', '/forum/register', 403, {'name':'Blocked', 'email':unique_email(), 'password':PASSWORD})
-    admin = c.login(ADMIN, ADMIN_PASSWORD)[0]['data']['access_token']
+    admin = c.actor_login(ADMIN, ADMIN_PASSWORD)
     board = c.call('GET','/forum')['boards'][0]
     require(board['name']=='Acceptance board', 'Installer board not persisted')
     thread = c.call('POST', f'/forum/boards/{board["id"]}/threads', 201, {'title':'Release acceptance topic','body':'Original content'}, token=admin)['id']
@@ -541,7 +617,7 @@ def seed_structure(base, state):
     group=c.call('POST','/forum/groups',201,{'handle':'release-private','name':'Release private','description':'Upgrade fixture','permissions':['forum:write','forum:moderate']},token=admin)['id']
     email=unique_email(); user=c.call('POST','/users',201,{'email':email,'name':'Release delegate','password':PASSWORD,'roles':['forum-member']},token=admin)['id']
     c.call('PUT',f'/forum/members/{user}/groups',200,{'primary_group_id':member_group,'secondary_group_ids':[group]},token=admin)
-    token=c.login(email)[0]['data']['access_token']
+    token=c.actor_login(email)
     cat=c.call('POST','/forum/categories',201,{'name':'Release confidential category','description':''},token=admin)['id']
     path=f'/forum/categories/{cat}/boards'
     root=c.call('POST',path,201,{'name':'Release confidential parent','description':'','node_type':'container'},token=admin)['id']
@@ -652,14 +728,14 @@ def verify_notifications(base, state, fixture):
     print('PASS physical dist notification outbox and personal inbox',flush=True)
 
 
-def verify_identity(site, env, report, base):
+def verify_identity(site, env, report, base, state):
     code = r'require "vendor/autoload.php"; (new CajeerEngine\Installer\InstallerEnvironment(".env"))->write(["FORUM_REGISTRATION"=>"true"], ".env.example");'
     run(site, env, report, 'open-registration', ['php','-r',code])
     c=Client(base)
     # The production installer intentionally persists a CLOSED community policy
     # in the database. The operator's .env switch is only an upper bound, not
     # an override of that policy. Enable both gates through the real ACP API.
-    admin=c.login(ADMIN,ADMIN_PASSWORD)[0]['data']['access_token']
+    admin=state[0]
     policy=c.call('GET','/forum/acp?view=settings',token=admin)
     values={k:v for k,v in policy['values'].items() if k not in ('paused','registration_open')}
     if not values['registration_enabled']:
@@ -964,7 +1040,7 @@ def seed_ecosystem(base, state):
     c=Client(base); admin=state[0]; email=unique_email()
     user=c.call('POST','/users',201,{'email':email,'name':'Release design delegate','password':PASSWORD,'roles':['forum-member']},token=admin)['id']
     c.call('PUT','/forum/acp/delegation/'+user,200,{'scopes':['forum:acp:settings']},token=admin)
-    token=c.login(email,PASSWORD)[0]['data']['access_token']
+    token=c.actor_login(email,PASSWORD)
     policy=c.call('GET','/forum/acp?view=settings',token=token)
     values=dict(policy['values']); values.pop('paused'); values.pop('registration_open');values['name']='Release ecosystem forum'
     policy=c.call('PUT','/forum/acp/policy',200,{'revision':policy['revision'],'values':values},token=token)
@@ -1066,7 +1142,7 @@ def main():
                 verify_groups(base,state)
                 verify_discussions(base,state)
                 verify_navigation(base,state)
-                identity_policy=verify_identity(site,env,report,base)
+                identity_policy=verify_identity(site,env,report,base,state)
                 if ecosystem is not None:
                     # Expected state must include the intentionally enabled
                     # registration gate, not the pre-identity policy snapshot.
@@ -1149,7 +1225,7 @@ def main():
             with http(site,env,report,'updated',port,current) as base:
                 if ecosystem:verify_ecosystem(base,state,ecosystem,current)
                 verify_content(base,state,fixture,content)
-                verify_data(base,state); verify_structure(base,fixture); verify_search_seo(base,state,fixture); verify_community(base,community); verify_community_live(base,community); verify_groups(base,state); verify_discussions(base,state); verify_navigation(base,state); verify_identity(site,env,report,base)
+                verify_data(base,state); verify_structure(base,fixture); verify_search_seo(base,state,fixture); verify_community(base,community); verify_community_live(base,community); verify_groups(base,state); verify_discussions(base,state); verify_navigation(base,state); verify_identity(site,env,report,base,state)
                 verify_data_integrity(site,env,report,fixture)
                 verify_profiles(base,fixture)
                 verify_read_tracking(base,state)
