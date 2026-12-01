@@ -60,6 +60,35 @@ class RecoveryBaseline(unittest.TestCase):
         self.assertEqual(json.loads((self.out/'recovery-source.json').read_text()), receipt)
         self.assertEqual((self.repo/'release.json').read_text(), '{}')
 
+    def test_generated_edition_passes_actual_changelog_doctor_check(self):
+        self.prepare()
+        baseline = self.out / 'baseline'
+        self.assertIn('## [1.5.12]', (baseline / 'CHANGELOG.md').read_text())
+        self.assertNotIn('## [1.5.12]', (self.out / 'target/CHANGELOG.md').read_text())
+        self.assertIn('## [1.6.0]', (baseline / 'CHANGELOG.md').read_text())
+        # Invoke the actual PHP doctor dependency against the generated edition,
+        # independent of Composer/DB. Other checks need the full dist and run in CI.
+        code = r'''require $argv[1].'/core/Rc/CheckResult.php';
+            require $argv[1].'/core/Rc/OperationsDocsVerifier.php';
+            require $argv[1].'/core/Forum/ForumVersion.php';
+            require $argv[1].'/core/Rc/DocsVerifier.php';
+            foreach ((new CajeerEngine\Rc\DocsVerifier($argv[2]))->verify() as $check) {
+                if ($check->name === 'changelog.current') {echo $check->status; exit($check->status === 'pass' ? 0 : 1);}
+            }
+            exit(2);'''
+        result = subprocess.run(['php', '-r', code, str(ROOT), str(baseline)],
+                                check=True, text=True, capture_output=True)
+        self.assertEqual(result.stdout, 'pass')
+
+    def test_existing_transition_heading_rejected(self):
+        path = self.repo / 'CHANGELOG.md'
+        path.write_text('## [1.5.12] — conflicting edition\n' + path.read_text())
+        self.git('commit', '-qam', 'conflicting changelog')
+        self.sha = self.git('rev-parse', 'HEAD')
+        with self.assertRaisesRegex(ValueError, 'already exists in source changelog'):
+            self.prepare()
+        self.assertFalse(self.out.exists())
+
     def test_refuse_existing_output(self):
         self.out.mkdir(); marker = self.out/'keep'; marker.write_text('safe')
         with self.assertRaises(FileExistsError): self.prepare()

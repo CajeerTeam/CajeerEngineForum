@@ -99,6 +99,50 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def await_queue_result(client, admin, ready, message, timeout=45, interval=1):
+    """Drive real queued work until the specific durable result is visible.
+
+    Forum wakeups deduplicate within ten-second slots. A second event in the
+    same slot can legitimately wait for the next one. Never equate a single
+    worker's processed counter with delivery of the requested object.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        result = client.call('POST', '/queue/work', 200, {'limit': 10}, token=admin)
+        require(result['failed'] == 0 and not result.get('backend_unavailable', False)
+                and result.get('ok', True), message + ': queue worker failed')
+        value = ready()
+        if value:
+            return value
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(message)
+        time.sleep(min(interval, remaining))
+
+
+def await_image_variants(client, admin, token, attachment, message):
+    path = '/forum/attachments/' + attachment
+    def ready():
+        variants = client.call('GET', path, token=token)['variants']
+        return variants if set(variants) == {'thumbnail', 'medium', 'large'} else None
+    return await_queue_result(client, admin, ready, message)
+
+
+def await_notifications(client, admin, token, post_ids, message, kind=None):
+    def ready():
+        data = client.call('GET', '/forum/notifications', token=token)
+        seen = {n['post_id'] for n in data['items'] if kind is None or n['kind'] == kind}
+        return data if set(post_ids) <= seen else None
+    return await_queue_result(client, admin, ready, message)
+
+
+def await_mail_delivery(client, admin, token, message):
+    def ready():
+        delivery = client.call('GET', '/forum/watch-settings', token=token)['delivery']
+        return delivery if delivery['sent'] >= 1 else None
+    return await_queue_result(client, admin, ready, message)
+
+
 def version(site):
     return json.loads((site / 'release.json').read_text())['edition_version']
 
@@ -422,10 +466,7 @@ def verify_media(base,state,fixture,media,variants=True):
     require(c.download_attachment(aid,token)==media['raw'],'Original image changed across upgrade/rollback')
     require(c.call('GET','/forum/threads/'+media['thread'],token=token)['posts'][0]['attachments'][0]['id']==aid,'Image binding changed')
     if variants:
-        for _ in range(5):
-            c.call('POST','/queue/work',200,{'limit':10},token=state[0])
-            if c.call('GET',path,token=token)['variants']:break
-        meta=c.call('GET',path,token=token)['variants'];require(set(meta)=={'thumbnail','medium','large'},'Legacy image variants not generated')
+        await_image_variants(c,state[0],token,aid,'Legacy image variants not generated')
         require(c.image_variant(aid,token=token).startswith(b'\x89PNG'),'Invalid raster derivative');c.call('GET',path+'/image/thumbnail',404)
         require(c.call('GET','/forum/media/status',token=state[0])['processor_available'],'Missing media processor')
     print('PASS physical dist original and private image variants' if variants else 'PASS restored original image',flush=True)
@@ -441,10 +482,7 @@ def verify_polls_questions(base,state,fixture):
     post=c.call('POST',qp+'/posts',201,{'body':'Accepted answer'},token=member)['id'];c.call('PUT',qp+'/accepted-answer',200,{'post_id':post},token=token)
     require(c.call('GET',qp,token=member)['interaction']['question']['accepted_post_id']==post,'Answer not accepted')
     c.call('GET',qp,404);c.call('GET',qp+'/answers',404);require(q not in [x['id'] for x in c.call('GET','/forum/questions')],'Private question leaked')
-    for _ in range(5):
-        c.call('POST','/queue/work',200,{'limit':10},token=token)
-        if any(n['kind']=='accepted' and n['post_id']==post for n in c.call('GET','/forum/notifications',token=member)['items']):break
-    else:raise AssertionError('Accepted answer notification not delivered')
+    await_notifications(c,token,member,[post],'Accepted answer notification not delivered',kind='accepted')
     print('PASS physical dist polls, Q&A, result visibility and private accepted notifications',flush=True)
 
 def verify_drafts_revisions(base,state):
@@ -509,10 +547,7 @@ def seed_content(base, state, fixture):
     private_file=c.upload_attachment('private.txt',b'Private content snapshot',token)['id'];admin_id=c.call('GET','/auth/me',token=admin)['user_id']
     private=c.call('POST','/forum/conversations',201,{'kind':'direct','title':'Content snapshot','participant_ids':[admin_id],'body':'[b]Private original[/b]','body_format':'bbcode','attachment_ids':[private_file]},token=token)
     c.call('PATCH','/forum/conversations/'+private['id']+'/messages/'+private['message_id'],200,{'body':'[b]Private edited[/b]','expected_revision':1},token=token)
-    for _ in range(8):
-        c.call('POST','/queue/work',200,{'limit':10},token=admin)
-        if c.call('GET','/forum/attachments/'+image,token=token)['variants']:break
-    else:raise AssertionError('Baseline derivative was not generated')
+    await_image_variants(c,admin,token,image,'Baseline derivative was not generated')
     f={'poll':poll,'post':post,'image':image,'published':published,'pending':pending,'pending_file':pending_file,'question':question,'conversation':private['id'],'message':private['message_id'],'private_file':private_file}
     f['snapshot']=content_snapshot(base,f,token,admin)
     print('PASS seeded full content platform before upgrade',flush=True)
@@ -718,9 +753,7 @@ def verify_notifications(base, state, fixture):
     c.call('POST',path+'/read',200,{'all':True},token=admin)
     require(c.call('GET',path,token=admin)['unread']==0,'Unexpected unread notification')
     reply=c.call('POST','/forum/threads/'+thread+'/posts',201,{'body':'Release notification reply'},token=fixture['token'])['id']
-    result=c.call('POST','/queue/work',200,{'limit':10},token=admin)
-    require(result['failed']==0 and result['forum_notifications_processed']>0,'Outbox did not run')
-    data=c.call('GET',path,token=admin)
+    data=await_notifications(c,admin,admin,[reply],'Outbox did not deliver the requested reply')
     require(data['unread']==1 and any(i['post_id']==reply and not i['is_read'] for i in data['items']),'Physical dist notification failed')
     item=next(i for i in data['items'] if i['post_id']==reply); require(c.call('GET',path+'/'+item['id'],token=admin)['thread_id']==thread,'Notification target failed')
     c.call('POST',path+'/read',200,{'id':item['id']},token=admin)
@@ -768,8 +801,7 @@ def verify_watches(base,state):
     require(c.call('GET',path,token=admin)['thread']['watch_mode']=='internal','Legacy watch mode not preserved')
     c.call('PUT',path+'/watch',200,{'enabled':True,'mode':'email'},token=watcher)
     c.call('POST',path+'/posts',201,{'body':'Physical dist email update'},token=admin)
-    result=c.call('POST','/queue/work',200,{'limit':10},token=admin)
-    require(result['forum_mail']['sent']>=1 and result['failed']==0,'Physical dist SMTP delivery failed')
+    await_mail_delivery(c,admin,watcher,'Physical dist SMTP delivery failed')
     _,token=mail_link(email,'/forum/unsubscribe',base)
     c.call('POST','/forum/unsubscribe',200,{'token':token})
     require(c.call('GET',path,token=watcher)['thread']['watch_mode']=='internal','Physical dist unsubscribe failed')
@@ -866,8 +898,7 @@ def seed_community(base,state):
     c.call('PUT','/forum/posts/'+post+'/reaction',200,{'enabled':True,'type':'helpful'},token=admin)
     c.call('PUT',url+'/watch',200,{'enabled':True,'mode':'email'},token=token)
     reply=c.call('POST',url+'/posts',201,{'body':'Persistent reply'},token=admin)['id']
-    work=c.call('POST','/queue/work',200,{'limit':10},token=admin)
-    require(work['failed']==0 and work['forum_mail']['sent']>=1,'Baseline email delivery did not run')
+    await_mail_delivery(c,admin,token,'Baseline email delivery did not run')
     mail_link(email,'/forum/unsubscribe',base)
     c.call('PUT',url+'/watch',200,{'enabled':True,'mode':'weekly'},token=token)
     late_reply=c.call('POST',url+'/posts',201,{'body':'Pending weekly digest'},token=admin)['id']
@@ -877,9 +908,8 @@ def seed_community(base,state):
     # notification outbox drains makes a healthy upgrade appear to have mutated
     # the inbox: the upgrade worker can promote that pending row to delivered.
     # Settle ready notification events now, but preserve the future weekly mail.
-    settled=c.call('POST','/queue/work',200,{'limit':10},token=admin)
-    require(settled['failed']==0 and settled['forum_notifications_processed']>=1,
-            'Pending baseline notification was not dispatched')
+    await_notifications(c,admin,token,[reply,late_reply],
+                        'Pending baseline notification was not dispatched')
     conv=c.call('POST','/forum/conversations',201,{'kind':'direct','title':'Community baseline private','participant_ids':[user],'body':'Persistent private message'},token=admin)
     cid=conv['id']; c.call('PATCH','/forum/conversations/'+cid+'/settings',200,{'muted':True},token=token)
     f={'token':token,'user':user,'owner':owner,'thread':thread,'post':post,'reply':reply,'conversation':cid,'field':field,'admin':admin,'email':email}

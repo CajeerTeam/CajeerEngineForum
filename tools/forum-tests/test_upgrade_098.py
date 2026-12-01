@@ -70,6 +70,56 @@ class UpgradeChainRegression(unittest.TestCase):
                 client.assured_actor(actor)
             self.assertEqual(probe.assured_login.call_count,2)
 
+    def test_queue_wait_crosses_deduplication_slot(self):
+        from unittest.mock import Mock, patch
+        from release_acceptance import await_queue_result
+        client=Mock(); client.call.return_value={'ok':True,'failed':0,'forum_notifications_processed':0}
+        clock=[0.0]
+        # A wakeup is already consumed in the current 10-second slot.
+        def ready(): return {'post_id':'wanted'} if clock[0]>=10 else None
+        def sleep(seconds): clock[0]+=seconds
+        with patch('release_acceptance.time.monotonic',side_effect=lambda:clock[0]), \
+             patch('release_acceptance.time.sleep',side_effect=sleep):
+            self.assertEqual(await_queue_result(client,'admin',ready,'missing'),{'post_id':'wanted'})
+        self.assertEqual(client.call.call_count,11)
+        self.assertEqual(client.call.call_args.kwargs['token'],'admin')
+
+    def test_queue_wait_rejects_worker_failure_even_if_result_exists(self):
+        from unittest.mock import Mock
+        from release_acceptance import await_queue_result
+        for result in ({'failed':1}, {'failed':0,'ok':False}, {'failed':0,'backend_unavailable':True}):
+            with self.subTest(result=result):
+                client=Mock();client.call.return_value=result;ready=Mock(return_value=True)
+                with self.assertRaisesRegex(RuntimeError,'queue worker failed'):
+                    await_queue_result(client,'admin',ready,'missing')
+                ready.assert_not_called()
+
+    def test_queue_wait_timeout_is_failure(self):
+        from unittest.mock import Mock, patch
+        from release_acceptance import await_queue_result
+        client=Mock();client.call.return_value={'failed':0,'processed':99}
+        clock=[0.0]
+        with patch('release_acceptance.time.monotonic',side_effect=lambda:clock[0]), \
+             patch('release_acceptance.time.sleep',side_effect=lambda n:clock.__setitem__(0,clock[0]+n)):
+            with self.assertRaisesRegex(RuntimeError,'target never delivered'):
+                await_queue_result(client,'admin',lambda:None,'target never delivered',timeout=3)
+        self.assertEqual(client.call.call_count,4)
+
+    def test_queue_wait_requires_specific_notifications_and_all_variants(self):
+        from unittest.mock import Mock, patch
+        from release_acceptance import await_notifications, await_image_variants
+        c=Mock();work={'failed':0,'forum_notifications_processed':99}
+        wrong={'items':[{'post_id':'wanted','kind':'reply'}]}
+        right={'items':[{'post_id':'wanted','kind':'accepted'}]}
+        c.call.side_effect=[work,wrong,work,right]
+        with patch('release_acceptance.time.sleep'):
+            self.assertEqual(await_notifications(c,'admin','member',['wanted'],'missing',kind='accepted'),right)
+        self.assertEqual(c.call.call_count,4)
+        c.reset_mock(); c.call.side_effect=[work,{'variants':{'thumbnail':{}}},work,{'variants':{'thumbnail':{},'medium':{},'large':{}}}]
+        with patch('release_acceptance.time.sleep'):
+            self.assertEqual(set(await_image_variants(c,'admin','member','image','missing')),{'thumbnail','medium','large'})
+        self.assertEqual(c.call.call_count,4)
+
     def test_supported_chronological_versions(self):
         verify_release_sequence(['0.8.7','0.9.2','0.9.8','0.9.9','1.0.0'])
 

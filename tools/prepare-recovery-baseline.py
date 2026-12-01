@@ -94,9 +94,19 @@ def prepare(root, destination, commit=TESTED_COMMIT):
         notice = ('\n> Qualification-only recovery transition 1.5.12. Derived from tested '
                   f'1.6.0 commit `{commit}`. This is not the original 1.5.11 release, '
                   'not production certification, and not authorized for publication.\n\n')
-        for name in ('README.md', 'CHANGELOG.md'):
-            p = baseline / name
-            p.write_text(notice + p.read_text())
+        readme = baseline / 'README.md'
+        readme.write_text(notice + readme.read_text())
+        changelog = baseline / 'CHANGELOG.md'
+        history = changelog.read_text()
+        # The rollback doctor checks the current edition's actual heading, not
+        # an informal notice. Preserve the source's release history verbatim.
+        if re.search(r'^## \[1\.5\.12\]', history, re.M):
+            raise ValueError('Recovery edition already exists in source changelog')
+        entry = (f'## [{RECOVERY_VERSION}] — Qualification-only recovery transition\n\n'
+                 f'- Derived from immutable source `{commit}` (Forum Edition {SOURCE_VERSION}).\n'
+                 '- Migration bytes and upstream engine version are unchanged.\n'
+                 '- Not the original 1.5.11 release; not production-certified or authorized for publication.\n\n')
+        changelog.write_text(notice + entry + history)
         receipt = {'schema': 1, 'scope': 'recovery-transition-qualification-only',
                    'source_commit': commit, 'source_version': SOURCE_VERSION,
                    'recovery_version': RECOVERY_VERSION, 'upstream_version': upstream,
