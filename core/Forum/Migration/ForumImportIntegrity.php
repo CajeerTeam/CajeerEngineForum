@@ -33,16 +33,21 @@ final class ForumImportIntegrity
         if($job===false)throw new \RuntimeException('Import job not found');
         $plan=json_decode((string)$job['plan_json'],true,512,JSON_THROW_ON_ERROR);
         if(!is_array($plan))throw new \RuntimeException('Malformed import plan');
-        $target=$db->driver()==='pgsql'?'CAST(m.target_id AS UUID)':'m.target_id';
+        $pgsql=$db->driver()==='pgsql';
+        $target=$pgsql?'CAST(m.target_id AS UUID)':'m.target_id';
+        // The historical import ledger stores category_id as VARCHAR(36),
+        // while PostgreSQL categories have UUID primary keys. Cast the ledger
+        // value (not the indexed category PK); an invalid UUID fails closed.
+        $category=$pgsql?'CAST(j.category_id AS UUID)':'j.category_id';
         // Keep the indexed varchar mapping key on the left for PostgreSQL UUID joins.
-        $participantUser=$db->driver()==='pgsql'?'CAST(p.user_id AS VARCHAR(36))':'p.user_id';
+        $participantUser=$pgsql?'CAST(p.user_id AS VARCHAR(36))':'p.user_id';
         $issues=[];$metrics=[];
         $check=static function(string $name,string $sql,array $args=[])use($pdo,&$issues,&$metrics):void{
             $count=self::count($pdo,$sql,$args);$metrics[$name]=$count;
             if($count>0)$issues[]=$name.'='.$count;
         };
         $check('missing_or_visible_quarantine',
-            "SELECT COUNT(*) FROM ce_forum_import_jobs j LEFT JOIN ce_forum_categories c ON c.id=j.category_id WHERE j.id=? AND (c.id IS NULL OR c.visibility<>'hidden')",[$jobId]);
+            "SELECT COUNT(*) FROM ce_forum_import_jobs j LEFT JOIN ce_forum_categories c ON c.id=$category WHERE j.id=? AND (c.id IS NULL OR c.visibility<>'hidden')",[$jobId]);
         $check('enabled_imported_accounts',
             "SELECT COUNT(*) FROM ce_forum_import_map m JOIN ce_users u ON u.id=$target WHERE m.job_id=? AND m.kind='users' AND m.outcome='imported' AND (u.status<>'disabled' OR u.disabled_at IS NULL)",[$jobId]);
         $check('exposed_imported_boards',

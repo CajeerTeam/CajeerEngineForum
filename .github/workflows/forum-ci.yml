@@ -526,7 +526,11 @@ jobs:
       - run: composer install --prefer-dist --no-interaction
       - name: Prepare isolated databases
         run: |
-          php -r '$p=new PDO("pgsql:host=127.0.0.1;port=5432;dbname=forum_install",getenv("DB_USERNAME"),getenv("DB_PASSWORD")); foreach (["forum_upgrade","forum_http","forum_identity","forum_test_phpunit","forum_test_core","forum_test_network","forum_test_load","forum_perf","forum_test_redis","forum_analytics","forum_ai_admin_actions","forum_ai_chat","forum_ai_insights","forum_ai_moderation","forum_ai_privacy","forum_ai_reliability","forum_ai_search","forum_ai_writing","forum_knowledge_sync","forum_platform_workflows","forum_support","forum_thread_ai","forum_unified_identity"] as $db) $p->exec("CREATE DATABASE ".$db);'
+          php -r '$p=new PDO("pgsql:host=127.0.0.1;port=5432;dbname=forum_install",getenv("DB_USERNAME"),getenv("DB_PASSWORD")); foreach (["forum_upgrade","forum_http","forum_identity","forum_test_phpunit","forum_test_core","forum_test_import_hardening","forum_test_network","forum_test_load","forum_perf","forum_test_redis","forum_analytics","forum_ai_admin_actions","forum_ai_chat","forum_ai_insights","forum_ai_moderation","forum_ai_privacy","forum_ai_reliability","forum_ai_search","forum_ai_writing","forum_knowledge_sync","forum_platform_workflows","forum_support","forum_thread_ai","forum_unified_identity"] as $db) $p->exec("CREATE DATABASE ".$db);'
+      - name: PostgreSQL import quarantine integrity (real PDO)
+        env:
+          DB_DATABASE: forum_test_import_hardening
+        run: php tools/forum-import-hardening-integration.php
       - name: PHPUnit PostgreSQL integration
         run: |
           mkdir -p storage/tmp/forum-ci

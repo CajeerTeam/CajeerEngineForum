@@ -1,5 +1,5 @@
 <?php
-/** Real PDO/SQLite target-schema regression for incomplete, corrupt, and resumed imports. */
+/** Real PDO/SQLite and PostgreSQL target-schema regression for incomplete, corrupt, and resumed imports. */
 declare(strict_types=1);
 use CajeerEngine\Database\{DatabaseManager,MigrationRunner};
 use CajeerEngine\Forum\Migration\ForumImportIntegrity;
@@ -11,15 +11,24 @@ spl_autoload_register(static function(string $class)use($root):void{
         if(is_file($file))require $file;
     }
 });
-if(!in_array('sqlite',PDO::getAvailableDrivers(),true)){
-    fwrite(STDERR,"PDO SQLite required for import hardening integration\n");exit(1);
+$driver=getenv('FORUM_TEST_DRIVER')?:'sqlite';
+if(!in_array($driver,['sqlite','pgsql'],true)||!in_array($driver,PDO::getAvailableDrivers(),true)){
+    fwrite(STDERR,"Real PDO $driver required for import hardening integration\n");exit(1);
+}
+if($driver==='pgsql'&&getenv('DB_DATABASE')!=='forum_test_import_hardening'){
+    throw new RuntimeException('Dedicated PostgreSQL import test database required');
 }
 $dir=sys_get_temp_dir().'/forum-hardening-'.bin2hex(random_bytes(8));
 if(!mkdir($dir,0700))throw new RuntimeException('Unable to initialize test snapshot');
 try{
-    putenv('APP_ENV=testing');putenv('DB_DRIVER=sqlite');putenv('SQLITE_DATABASE='.$dir.'/target.sqlite');
+    putenv('APP_ENV=testing');putenv('DB_DRIVER='.$driver);
+    if($driver==='sqlite')putenv('SQLITE_DATABASE='.$dir.'/target.sqlite');
     $db=new DatabaseManager(new ConfigRepository($root));$pdo=$db->connection();
-    (new MigrationRunner($pdo,$root.'/migrations'))->run('sqlite');
+    if($driver==='pgsql'&&$pdo->query('SELECT current_database()')->fetchColumn()!=='forum_test_import_hardening')
+        throw new RuntimeException('Unsafe PostgreSQL import test database');
+    (new MigrationRunner($pdo,$root.'/migrations'))->run($driver);
+    // Roll back fixture writes even on a failed assertion; schema stays migrated.
+    $pdo->beginTransaction();
     $u='a0000000-0000-4000-8000-000000000001';$v='a0000000-0000-4000-8000-000000000002';
     $category='a0000000-0000-4000-8000-000000000003';$board='a0000000-0000-4000-8000-000000000004';
     $conversation='a0000000-0000-4000-8000-000000000005';$message='a0000000-0000-4000-8000-000000000006';
@@ -37,6 +46,15 @@ try{
     $check=static function(bool $test,string $name):void{if(!$test)throw new RuntimeException('FAILED '.$name);echo 'PASS '.$name."\n";};
     $report=ForumImportIntegrity::inspect($db,$job);
     $check($report['ok'] && !$report['complete'],'incomplete, quarantined import reports safe but not accepted');
+    $pdo->prepare("UPDATE ce_forum_categories SET visibility='public' WHERE id=?")->execute([$category]);
+    $report=ForumImportIntegrity::inspect($db,$job);
+    $check(!$report['ok'] && $report['counts']['missing_or_visible_quarantine']===1,'visible quarantine category rejected');
+    $pdo->prepare("UPDATE ce_forum_categories SET visibility='hidden' WHERE id=?")->execute([$category]);
+    $pdo->prepare('UPDATE ce_forum_import_jobs SET category_id=? WHERE id=?')->execute(['a0000000-0000-4000-8000-000000000099',$job]);
+    $report=ForumImportIntegrity::inspect($db,$job);
+    $check(!$report['ok'] && $report['counts']['missing_or_visible_quarantine']===1,'missing quarantine category rejected');
+    $pdo->prepare('UPDATE ce_forum_import_jobs SET category_id=? WHERE id=?')->execute([$category,$job]);
+    $check(ForumImportIntegrity::inspect($db,$job)['ok'],'restored quarantine identity accepted');
     $pdo->prepare("UPDATE ce_forum_boards SET visibility='public' WHERE id=?")->execute([$board]);
     $check(!ForumImportIntegrity::inspect($db,$job)['ok'],'premature public exposure blocked');
     $pdo->prepare("UPDATE ce_forum_boards SET visibility='hidden' WHERE id=?")->execute([$board]);
@@ -76,6 +94,7 @@ try{
     $check(ForumImportIntegrity::inspect($db,$job,true)['complete'],'completed job correctly indicated');
     echo "Import hardening integration PASS\n";
 } finally {
+    if(isset($pdo)&&$pdo->inTransaction())$pdo->rollBack();
     unset($pdo,$db);
     foreach(glob($dir.'/*')?:[] as $file)@unlink($file);
     @rmdir($dir);
