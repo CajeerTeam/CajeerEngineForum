@@ -37,7 +37,7 @@ jobs:
           set -euo pipefail
           python3 tools/ci-source-baseline.py scope --output "$RUNNER_TEMP/ci-scope.json"
           echo "production=$FORUM_RELEASE_CERTIFICATION" >> "$GITHUB_OUTPUT"
-      - name: Locked dependency audit and canonical artifact build
+      - name: Validate release identity and install locked dependencies
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_PUBLIC_B64: ${{ vars.FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64 }}
@@ -56,7 +56,13 @@ jobs:
           composer validate --strict
           composer install --no-dev --prefer-dist --no-interaction --no-progress --optimize-autoloader
           composer check-platform-reqs --no-dev
-          composer audit --locked --no-dev --format=json --abandoned=fail > "$RUNNER_TEMP/forum-candidate/dependency-audit.json"
+      - name: Audit locked production dependencies (fail closed)
+        run: |
+          set -euo pipefail
+          composer audit --locked --no-dev --format=json --abandoned=fail | tee "$RUNNER_TEMP/forum-candidate/dependency-audit.json"
+      - name: Build and verify canonical release artifacts
+        run: |
+          set -euo pipefail
           node admin/scripts/publish-admin-assets.mjs
           node admin/scripts/publish-admin-assets.mjs --check
           php bin/cajeer admin:assets --check

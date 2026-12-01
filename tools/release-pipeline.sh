@@ -27,7 +27,7 @@ export TZ=UTC
 composer validate --strict
 composer install --no-dev --prefer-dist --no-interaction --no-progress --optimize-autoloader
 composer check-platform-reqs --no-dev
-composer audit --locked --no-dev --format=json --abandoned=fail > "$out/dependency-audit.json"
+composer audit --locked --no-dev --format=json --abandoned=fail | tee "$out/dependency-audit.json"
 node admin/scripts/publish-admin-assets.mjs
 node admin/scripts/publish-admin-assets.mjs --check
 php bin/cajeer admin:assets --check
