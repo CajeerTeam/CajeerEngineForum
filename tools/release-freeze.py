@@ -163,7 +163,7 @@ def check():
     try:
         git('rev-parse', '--verify', baseline + '^{commit}')
     except (subprocess.CalledProcessError, OSError):
-        if tagged or (os.getenv('GITHUB_EVENT_NAME') == 'push' and os.getenv('GITHUB_REF') == 'refs/heads/main'):
+        if tagged or os.getenv('FORUM_RELEASE_CERTIFICATION') == 'true' or (os.getenv('GITHUB_EVENT_NAME') == 'push' and os.getenv('GITHUB_REF') == 'refs/heads/main' and os.getenv('FORUM_RELEASE_CERTIFICATION') != 'false'):
             raise ValueError('Publishing source requires an authentic historical baseline tag: ' + baseline + '; restore the original tag and publisher-signed release assets. Do not tag HEAD or re-sign rebuilt historical ZIPs.')
         print('PASS development source identity; historical tag admission deferred:', baseline)
         return

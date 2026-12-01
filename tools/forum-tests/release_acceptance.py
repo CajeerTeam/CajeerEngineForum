@@ -996,11 +996,27 @@ def verify_ecosystem(base, state, saved, current):
         require(c.call('POST','/forum/acp/maintenance',200,{'action':'ecosystem_check'},token=admin)['ok'],'ACP ecosystem check failed')
     print('PASS physical ACP delegation, policy, published theme and signed plugin state',flush=True)
 
+def admit_ci_transition(candidate, artifact, previous, current, intermediates):
+    """Only a real source-only CI receipt admits the distinct transition fixture.
+
+    This cannot replace the production predecessor check. Verify the signed ZIP,
+    candidate/run/commit binding and non-publishing scope before starting HTTP/DB.
+    """
+    require(os.environ.get('FORUM_RELEASE_CERTIFICATION') == 'false', 'Transition is forbidden outside source qualification CI')
+    require(current == '1.6.0' and previous is not None and not intermediates, 'Unexpected transition chain')
+    require(artifact.resolve() == (candidate/'cajeerengine-1.6.0-dist.zip').resolve()
+            and previous.name == 'cajeerengine-1.5.12-dist.zip', 'Transition artifacts do not match selected candidate')
+    subprocess.run(['python3', str(ROOT/'tools/ci-source-baseline.py'), 'verify', '--directory', str(previous.parent),
+                    '--candidate', str(candidate)], cwd=ROOT, check=True, timeout=240)
+    return '1.5.12'
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifact',type=Path,required=True)
     parser.add_argument('--previous',type=Path,help='Authentic historical signed-update baseline dist')
     parser.add_argument('--intermediate',type=Path,action='append',default=[],help='Authentic intermediate dist, oldest first; each is installed with the real updater')
+    parser.add_argument('--ci-transition-candidate', type=Path, help='Source-qualification-only candidate directory; never production evidence')
     parser.add_argument('--driver',choices=('sqlite','pgsql'),default='sqlite')
     parser.add_argument('--report',type=Path,required=True)
     args=parser.parse_args(); report=args.report.resolve(); report.mkdir(parents=True,exist_ok=True)
@@ -1010,10 +1026,12 @@ def main():
         work=Path(tmp); port=free_port()
         # With --previous use the authentic baseline for upgrade, not a relabelled current tree.
         previous=args.previous.resolve() if args.previous else None
+        ci_transition = args.ci_transition_candidate is not None
+        allowed_transition = admit_ci_transition(args.ci_transition_candidate.resolve(), artifact, previous, current, args.intermediate) if ci_transition else None
         initial=current
         if previous:
             with zipfile.ZipFile(previous) as z: initial=json.loads(z.read('cajeerengine/release.json'))['edition_version']
-            require(initial in ('0.5.5','0.5.6','0.6.0','0.6.1','0.6.2','0.6.3','0.6.4','0.6.5','0.6.6','0.7.0','0.7.1','0.7.2','0.7.3','0.7.4','0.7.5','0.7.6','0.7.7','0.8.0','0.8.1','0.8.2','0.8.3','0.8.4','0.8.5','0.8.6','0.8.7','0.9.0','0.9.1','0.9.2','0.9.3','0.9.4','0.9.5','0.9.6','0.9.7','0.9.8','0.9.9','1.5.11'),'Unsupported authentic baseline')
+            require(initial == allowed_transition or initial in ('0.5.5','0.5.6','0.6.0','0.6.1','0.6.2','0.6.3','0.6.4','0.6.5','0.6.6','0.7.0','0.7.1','0.7.2','0.7.3','0.7.4','0.7.5','0.7.6','0.7.7','0.8.0','0.8.1','0.8.2','0.8.3','0.8.4','0.8.5','0.8.6','0.8.7','0.9.0','0.9.1','0.9.2','0.9.3','0.9.4','0.9.5','0.9.6','0.9.7','0.9.8','0.9.9','1.5.11'),'Unsupported authentic baseline')
         stages=[]
         require(previous is not None or not args.intermediate, 'Intermediate releases require --previous')
         for intermediate in args.intermediate:
@@ -1024,7 +1042,7 @@ def main():
         releases=[initial,*[v for _,v in stages],current] if previous else [current]
         if previous:
             verify_release_sequence(releases)
-            if current == "1.6.0": require(releases[-2] == "1.5.11", "Actual 1.5.11 predecessor is required")
+            if current == "1.6.0": require(releases[-2] == (allowed_transition or "1.5.11"), "Actual 1.5.11 predecessor or explicitly admitted CI transition is required")
         site=unpack(previous or artifact,work/'live',initial)
         if previous and args.driver == 'pgsql' and tuple(map(int,initial.split('.'))) < (1,0,0):
             enable_legacy_pgsql_fts_compat(work,env)
@@ -1185,7 +1203,10 @@ def main():
                 commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=10).strip()
             receipt=chain_receipt(releases,[previous,*[path for path,_ in stages],artifact],
                                  commit,True,True)
-            destination=report/'upgrade-chain.json'
+            if ci_transition:
+                receipt['scope'] = 'source-qualification-only'
+                receipt['historical_release'] = False
+            destination=report/('ci-transition-chain.json' if ci_transition else 'upgrade-chain.json')
             with destination.open('x') as output:
                 json.dump(receipt,output,indent=2,sort_keys=True)
                 output.write('\n')

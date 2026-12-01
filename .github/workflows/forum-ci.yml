@@ -7,13 +7,18 @@ permissions:
   contents: read
 env:
   FORUM_CURRENT_VERSION: ${{ '1.6.0' }}
+  # A tag always requests strict certification. A main push requests it only
+  # when the maintainer explicitly enables the release campaign in repository vars.
+  FORUM_RELEASE_CERTIFICATION: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FORUM_CERTIFY_RELEASE == 'true') }}
 concurrency:
   group: forum-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   release-candidate:
+    outputs:
+      production: ${{ steps.scope.outputs.production }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,6 +31,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Select explicit qualification scope
+        id: scope
+        run: |
+          set -euo pipefail
+          python3 tools/ci-source-baseline.py scope --output "$RUNNER_TEMP/ci-scope.json"
+          echo "production=$FORUM_RELEASE_CERTIFICATION" >> "$GITHUB_OUTPUT"
       - name: Locked dependency audit and canonical artifact build
         env:
           GH_TOKEN: ${{ github.token }}
@@ -33,10 +44,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/forum-candidate"
+          cp "$RUNNER_TEMP/ci-scope.json" "$RUNNER_TEMP/forum-candidate/ci-scope.json"
           test "$(php -r 'echo json_decode(file_get_contents("release.json"), true, 512, JSON_THROW_ON_ERROR)["edition_version"];')" = "$FORUM_CURRENT_VERSION"
           test "$(php -r 'echo json_decode(file_get_contents("release.json"), true, 512, JSON_THROW_ON_ERROR)["channel"];')" = "$([ "$FORUM_CURRENT_VERSION" = 1.0.0-rc.1 ] && echo rc || echo stable)"
           # A historical source tag alone is not evidence of a published distribution.
-          if [[ "$FORUM_CURRENT_VERSION" == 1.6.0 && ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ) ]]; then
+          if [[ "$FORUM_CURRENT_VERSION" == 1.6.0 && "$FORUM_RELEASE_CERTIFICATION" == true ]]; then
             printf '%s\n' "$RELEASE_PUBLIC_B64" > "$RUNNER_TEMP/forum-baseline.pub"
             python3 tools/fetch-historical-dist.py --version 1.5.11 --directory "$RUNNER_TEMP/forum-historical-admission" --trusted-key "$RUNNER_TEMP/forum-baseline.pub" > "$RUNNER_TEMP/forum-candidate/historical-baseline.json"
           fi
@@ -53,14 +65,14 @@ jobs:
           php bin/cajeer release:verify --dist --strict --artifact="$RUNNER_TEMP/forum-candidate/cajeerengine-${FORUM_CURRENT_VERSION}-dist.zip"
           php bin/cajeer release:verify --strict --artifact="$RUNNER_TEMP/forum-candidate/cajeerengine-${FORUM_CURRENT_VERSION}-source.zip"
       - name: Verify configured publisher keypair (independent of baseline admission)
-        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        if: ${{ !cancelled() && env.FORUM_RELEASE_CERTIFICATION == 'true' }}
         env:
-          RELEASE_SECRET_B64: ${{ secrets.FORUM_RELEASE_SIGNING_KEY_B64 }}
+          RELEASE_SECRET_B64: ${{ env.FORUM_RELEASE_CERTIFICATION == 'true' && secrets.FORUM_RELEASE_SIGNING_KEY_B64 || '' }}
           RELEASE_PUBLIC_B64: ${{ vars.FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64 }}
         run: php tools/check-release-keypair.php
       - name: Sign exact ZIP bytes and verify Ed25519 against CI/release trust root
         env:
-          RELEASE_SECRET_B64: ${{ secrets.FORUM_RELEASE_SIGNING_KEY_B64 }}
+          RELEASE_SECRET_B64: ${{ env.FORUM_RELEASE_CERTIFICATION == 'true' && secrets.FORUM_RELEASE_SIGNING_KEY_B64 || '' }}
           RELEASE_PUBLIC_B64: ${{ vars.FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64 }}
         run: |
           set -euo pipefail
@@ -69,10 +81,8 @@ jobs:
           key="$RUNNER_TEMP/forum-ci-release.secret"
           trap 'if [[ -f "$key" ]]; then shred -u "$key" || rm -f "$key"; fi' EXIT
           pub="$dir/ci-release.pub"
-          # Only pull requests and non-publishing development branches may use disposable keys.
-          # Main publishes conventional releases via workflow_run, so its CI MUST use
-          # the publisher-owned key rather than a newly generated (untrusted) CI key.
-          if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ]]; then
+          # Qualification-only artifacts never enter the publishing workflow.
+          if [[ "$FORUM_RELEASE_CERTIFICATION" == true ]]; then
             [[ -n "$RELEASE_SECRET_B64" && -n "$RELEASE_PUBLIC_B64" ]] || { echo 'Publishing refs require an external Ed25519 release signing key and trust root' >&2; exit 1; }
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               [[ "$GITHUB_REF" == "refs/tags/v${FORUM_CURRENT_VERSION}" ]] || { echo 'Tagged release version mismatch' >&2; exit 1; }
@@ -86,10 +96,31 @@ jobs:
             php bin/cajeer release:sign --package="$dir/cajeerengine-${FORUM_CURRENT_VERSION}-$mode.zip" --secret-key="$key"
           done
           php tools/verify-signed-release.php "$dir" "$pub"
+          if [[ "$FORUM_RELEASE_CERTIFICATION" == false ]]; then
+            # Build a distinct test-only transition from the tested ancestor. The
+            # original 1.5.11 SQL executor cannot install dollar-quoted PostgreSQL
+            # functions. Do not silently repair/relabel the original version.
+            # Both packages receive the same disposable signature, never publisher trust.
+            old="$RUNNER_TEMP/forum-ci-baseline-source"
+            out="$RUNNER_TEMP/forum-ci-baseline"
+            python3 tools/ci-source-baseline.py extract --directory "$old"
+            mkdir -p "$out"
+            (cd "$old"; export SOURCE_DATE_EPOCH="$(git -C "$GITHUB_WORKSPACE" show -s --format=%ct 51f64a812b665b98c657b4bf667b4fcb8d6b45fb)"; composer install --no-dev --prefer-dist --no-interaction --no-progress --optimize-autoloader; composer check-platform-reqs --no-dev; php tools/build-release.php --dist --target-dir="$out" --json)
+            artifact="$out/cajeerengine-1.5.12-dist.zip"
+            php bin/cajeer release:sign --package="$artifact" --secret-key="$key"
+            python3 tools/ci-source-baseline.py record --directory "$out" --candidate "$dir"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: forum-signed-candidate
           path: ${{ runner.temp }}/forum-candidate/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: env.FORUM_RELEASE_CERTIFICATION == 'false'
+        with:
+          name: forum-source-baseline-ci-only
+          path: ${{ runner.temp }}/forum-ci-baseline/
           if-no-files-found: error
           retention-days: 14
   test:
@@ -265,6 +296,7 @@ jobs:
       - run: python tools/forum-tests/test_historical_dist.py
       - run: python tools/forum-tests/test_restore_historical_release.py
       - run: python tools/forum-tests/test_recovery_baseline.py
+      - run: python tools/forum-tests/test_ci_source_baseline.py
       - run: python tools/forum-tests/observability_sql_regression.py
       - run: php tools/forum-installer-regression.php
       - name: Network API and security regression (SQLite)
@@ -781,7 +813,6 @@ jobs:
       DB_PORT: '5432'
       DB_USERNAME: forum_ci
       DB_PASSWORD: 'ForumCI-Disposable-123!'
-      FORUM_BASELINE_REF: ${{ vars.FORUM_BASELINE_REF || 'v0.8.7' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -820,7 +851,12 @@ jobs:
           composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
           mkdir -p storage/tmp/forum-ci/release
           php tools/verify-signed-release.php "$RUNNER_TEMP/forum-current" "$RUNNER_TEMP/forum-current/ci-release.pub"
-      - name: Admit exact historical dist for release and recovery matrices
+      - uses: actions/download-artifact@v4
+        if: env.FORUM_RELEASE_CERTIFICATION == 'false'
+        with:
+          name: forum-source-baseline-ci-only
+          path: ${{ runner.temp }}/forum-previous-dist
+      - name: Admit exact baseline for release and recovery matrices
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_PUBLIC_B64: ${{ vars.FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64 }}
@@ -828,8 +864,7 @@ jobs:
           set -euo pipefail
           baseline=1.5.11
           candidate="$RUNNER_TEMP/forum-current"
-          if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ]]; then
-            # Match the independent trust root and the exact baseline admitted by this run.
+          if [[ "$FORUM_RELEASE_CERTIFICATION" == true ]]; then
             pub="$RUNNER_TEMP/forum-release-matrix.pub"
             printf '%s\n' "$RELEASE_PUBLIC_B64" > "$pub"
             cmp "$pub" "$candidate/ci-release.pub"
@@ -839,36 +874,26 @@ jobs:
               --expected-receipt "$candidate/historical-baseline.json" \
               > storage/tmp/forum-ci/release/historical-baseline.json
           else
-            # Source compatibility only: never claim this rebuilt dist was published.
-            ref=refs/tags/v1.5.11
-            if ! git rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
-              ref=''
-              for sha in $(git rev-list HEAD -- release.json); do
-                found=$(git show "$sha:release.json" | php -r 'echo json_decode(stream_get_contents(STDIN),true,512,JSON_THROW_ON_ERROR)["edition_version"]??"";')
-                if [ "$found" = "$baseline" ]; then ref="$sha"; break; fi
-              done
-              [[ -n "$ref" ]] || { echo "No historical commit for $baseline" >&2; exit 1; }
-            fi
-            git merge-base --is-ancestor "$ref" HEAD
-            mkdir -p "$RUNNER_TEMP/forum-previous"
-            git archive "$ref" | tar -x -C "$RUNNER_TEMP/forum-previous"
-            cd "$RUNNER_TEMP/forum-previous"
-            php -r 'exit(json_decode(file_get_contents("release.json"),true,512,JSON_THROW_ON_ERROR)["edition_version"]==="1.5.11"?0:1);'
-            composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
-            php tools/build-release.php --dist --target-dir="$RUNNER_TEMP/forum-previous-dist" --json
+            baseline=1.5.12
+            python3 tools/ci-source-baseline.py verify --directory "$RUNNER_TEMP/forum-previous-dist" --candidate "$candidate"
+            cp "$candidate/source-baseline.json" storage/tmp/forum-ci/release/source-baseline.json
           fi
           echo "FORUM_BASELINE_VERSION=$baseline" >> "$GITHUB_ENV"
       - name: Clean install, live HTTP, identity and corrupt-ledger rejection
         env:
           FORUM_TEST_RELEASE_DB: forum_test_release_clean
         run: python tools/forum-tests/release_acceptance.py --driver ${{ matrix.driver }} --artifact "$RUNNER_TEMP/forum-current/cajeerengine-${FORUM_CURRENT_VERSION}-dist.zip" --report storage/tmp/forum-ci/release/clean
-      - name: Signed upgrade from authentic baseline, recovery and rollback
+      - name: Signed upgrade from selected baseline, recovery and rollback
         env:
           FORUM_TEST_RELEASE_DB: forum_test_release_upgrade
         run: |
           set -euo pipefail
-          python tools/forum-tests/release_acceptance.py --driver ${{ matrix.driver }} --artifact "$RUNNER_TEMP/forum-current/cajeerengine-${FORUM_CURRENT_VERSION}-dist.zip" --previous "$RUNNER_TEMP/forum-previous-dist/cajeerengine-${FORUM_BASELINE_VERSION}-dist.zip" --report storage/tmp/forum-ci/release/upgrade
-      - name: Cold recovery from authentic baseline after loss of source host and database
+          mode=()
+          if [[ "$FORUM_RELEASE_CERTIFICATION" == false ]]; then
+            mode=(--ci-transition-candidate "$RUNNER_TEMP/forum-current")
+          fi
+          python tools/forum-tests/release_acceptance.py --driver ${{ matrix.driver }} --artifact "$RUNNER_TEMP/forum-current/cajeerengine-${FORUM_CURRENT_VERSION}-dist.zip" --previous "$RUNNER_TEMP/forum-previous-dist/cajeerengine-${FORUM_BASELINE_VERSION}-dist.zip" "${mode[@]}" --report storage/tmp/forum-ci/release/upgrade
+      - name: Cold recovery from verified baseline after loss of source host and database
         env:
           FORUM_TEST_RELEASE_DB: forum_test_release_dr
           FORUM_DR_PASSWORD: ForumDR-Disposable-123!
@@ -956,19 +981,30 @@ jobs:
         with:
           name: forum-signed-candidate
           path: ${{ runner.temp }}/forum-host
-      - name: Build authentic tagged systemd upgrade baseline
+      - uses: actions/download-artifact@v4
+        if: env.FORUM_RELEASE_CERTIFICATION == 'false'
+        with:
+          name: forum-source-baseline-ci-only
+          path: ${{ runner.temp }}/forum-host-baseline
+      - name: Verify exact systemd upgrade baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PUBLIC_B64: ${{ vars.FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64 }}
         run: |
           set -euo pipefail
-          ref=refs/tags/v1.5.11
-          expected=1.5.11
-          git rev-parse --verify "${ref}^{commit}"
-          git merge-base --is-ancestor "$ref" HEAD
-          dir="$RUNNER_TEMP/forum-systemd-old"
-          mkdir -p "$dir"
-          git archive "$ref" | tar -x -C "$dir"
-          echo "FORUM_SYSTEMD_BASELINE=$expected" >> "$GITHUB_ENV"
-          test "$(php -r 'echo json_decode(file_get_contents($argv[1]),true,512,JSON_THROW_ON_ERROR)["edition_version"];' "$dir/release.json")" = "$expected"
-          (cd "$dir"; composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader; php tools/build-release.php --dist --target-dir="$RUNNER_TEMP/forum-host" --json)
+          candidate="$RUNNER_TEMP/forum-host"
+          baseline="$RUNNER_TEMP/forum-host-baseline"
+          version=1.5.11
+          if [[ "$FORUM_RELEASE_CERTIFICATION" == true ]]; then
+            pub="$RUNNER_TEMP/forum-host-publisher.pub"
+            printf '%s\n' "$RELEASE_PUBLIC_B64" > "$pub"
+            cmp "$pub" "$candidate/ci-release.pub"
+            python3 tools/fetch-historical-dist.py --version 1.5.11 --directory "$baseline" --trusted-key "$pub" --expected-receipt "$candidate/historical-baseline.json"
+          else
+            version=1.5.12
+            python3 tools/ci-source-baseline.py verify --directory "$baseline" --candidate "$candidate"
+          fi
+          echo "FORUM_SYSTEMD_BASELINE=$version" >> "$GITHUB_ENV"
       - name: Verify canonical signed candidate and run host safety tests
         run: |
           set -euo pipefail
@@ -986,7 +1022,7 @@ jobs:
           CE_DB_PASSWORD: ForumDeployDisposable123
         run: |
           export CE_CERT_REPORT="$RUNNER_TEMP/forum-host/production-acceptance.json"
-          sudo --preserve-env=CE_DEPLOY_DISPOSABLE,CE_DB_USER,CE_DB_PASSWORD,CE_CERT_REPORT bash /var/lib/ce-forum-ci-source/deploy/host-smoke.sh "$RUNNER_TEMP/forum-host/cajeerengine-${FORUM_CURRENT_VERSION}-dist.zip" "$RUNNER_TEMP/forum-host/cajeerengine-${FORUM_SYSTEMD_BASELINE}-dist.zip"
+          sudo --preserve-env=CE_DEPLOY_DISPOSABLE,CE_DB_USER,CE_DB_PASSWORD,CE_CERT_REPORT bash /var/lib/ce-forum-ci-source/deploy/host-smoke.sh "$RUNNER_TEMP/forum-host/cajeerengine-${FORUM_CURRENT_VERSION}-dist.zip" "$RUNNER_TEMP/forum-host-baseline/cajeerengine-${FORUM_SYSTEMD_BASELINE}-dist.zip"
       - name: Upload production host evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -1143,12 +1179,8 @@ jobs:
           fi
   container-upgrade:
     needs: [release-candidate]
-    # Diagnose the baseline independently even if candidate admission failed.
-    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
-    env:
-      FORUM_BASELINE_REF: ${{ vars.FORUM_BASELINE_REF || 'v0.8.7' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1158,94 +1190,55 @@ jobs:
           php-version: '8.4'
           extensions: mbstring, sodium, zip, dom, xml, curl, openssl, gd
           tools: composer:v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: actions/download-artifact@v4
-        if: ${{ needs.release-candidate.result == 'success' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         with:
           name: forum-signed-candidate
           path: ${{ runner.temp }}/forum-container-candidate
-      - name: Build authentic old and target signed images
+      - uses: actions/download-artifact@v4
+        if: env.FORUM_RELEASE_CERTIFICATION == 'false'
+        with:
+          name: forum-source-baseline-ci-only
+          path: ${{ runner.temp }}/container-old-dist
+      - name: Build verified old and target signed images
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_PUBLIC_B64: ${{ vars.FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64 }}
-          CANDIDATE_RESULT: ${{ needs.release-candidate.result }}
         run: |
           set -euo pipefail
           root="$PWD"; old="$RUNNER_TEMP/forum-container-old"
-          mkdir -p "$old"
-          ref="$FORUM_BASELINE_REF"
-          baseline_version=0.8.7
-          if [ "$FORUM_CURRENT_VERSION" = 1.0.0-rc.1 ]; then
-            ref=refs/tags/v0.9.9; baseline_version=0.9.9
-          fi
-          if [ "$FORUM_CURRENT_VERSION" = 1.6.0 ]; then
-            ref=refs/tags/v1.5.11; baseline_version=1.5.11
-          fi
-          echo "FORUM_COMPOSE_BASELINE=$baseline_version" >> "$GITHUB_ENV"
-          if [[ "$FORUM_CURRENT_VERSION" == 1.6.0 && ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ) ]]; then
-            # Use the exact published historical dist and the exact signed candidate
-            # from this run. Neither archive may be rebuilt or re-signed here.
+          baseline_version=1.5.11
+          candidate="$RUNNER_TEMP/forum-container-candidate"
+          baseline="$RUNNER_TEMP/container-old-dist"
+          pub="$candidate/ci-release.pub"
+          php tools/verify-signed-release.php "$candidate" "$pub"
+          if [[ "$FORUM_RELEASE_CERTIFICATION" == true ]]; then
             pub="$RUNNER_TEMP/container-upgrade.pub"
             printf '%s\n' "$RELEASE_PUBLIC_B64" > "$pub"
-            baseline_receipt="$RUNNER_TEMP/container-baseline.json"
-            candidate="$RUNNER_TEMP/forum-container-candidate"
-            expected=()
-            if [[ "$CANDIDATE_RESULT" == success ]]; then
-              expected=(--expected-receipt "$candidate/historical-baseline.json")
-            fi
-            python3 tools/fetch-historical-dist.py --version "$baseline_version" --directory "$RUNNER_TEMP/container-old-dist" --trusted-key "$pub" "${expected[@]}" > "$baseline_receipt"
-            [[ "$CANDIDATE_RESULT" == success ]] || { echo 'No admitted signed target candidate for this run' >&2; exit 1; }
-            # The fetcher rejects different verified historical bytes and removes the failed download.
             cmp "$pub" "$candidate/ci-release.pub"
-            php tools/verify-signed-release.php "$candidate" "$pub"
-            ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$baseline_receipt")
+            python3 tools/fetch-historical-dist.py --version "$baseline_version" --directory "$baseline" --trusted-key "$pub" --expected-receipt "$candidate/historical-baseline.json" > "$RUNNER_TEMP/container-baseline.json"
+            ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$RUNNER_TEMP/container-baseline.json")
+            mkdir -p "$old"
             git archive "$ref" | tar -x -C "$old"
-            for v in old new; do
-              if [ "$v" = old ]; then
-                version="$baseline_version"; tree="$old"; dir="$RUNNER_TEMP/container-old-dist"
-              else
-                version="$FORUM_CURRENT_VERSION"; tree="$root"; dir="$candidate"
-              fi
-              artifact="$dir/cajeerengine-$version-dist.zip"
-              sha=$(sha256sum "$artifact" | cut -d' ' -f1)
-              sh "$tree/deploy/container/prepare.sh" "$artifact" "$pub" "$sha" "$version"
-              printf 'CE_RELEASE_VERSION=%s\nCE_RELEASE_SHA256=%s\n' "$version" "$sha" > "$RUNNER_TEMP/container-$v.env"
-            done
           else
-            # Development-only source compatibility smoke; disposable signatures
-            # are not proof of an official published historical distribution.
-            if [ "$ref" = v0.8.7 ]; then
-              for tag in v0.8.7 0.8.7; do
-                if git rev-parse --verify "refs/tags/$tag^{commit}" >/dev/null 2>&1; then ref="refs/tags/$tag"; break; fi
-              done
-            fi
-            if ! git rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
-              # Branch CI can test the authentic versioned commit when legacy
-              # releases have not yet been tagged. Published tags stay fail-closed.
-              [[ "$GITHUB_REF" != refs/tags/* ]] || { echo "Missing historical release tag: $ref" >&2; exit 1; }
-              ref=''
-              for sha in $(git rev-list HEAD -- release.json); do
-                found=$(git show "$sha:release.json" | php -r 'echo json_decode(stream_get_contents(STDIN),true,512,JSON_THROW_ON_ERROR)["edition_version"]??"";')
-                if [ "$found" = "$baseline_version" ]; then ref="$sha"; break; fi
-              done
-              [[ -n "$ref" ]] || { echo "No historical commit for $baseline_version" >&2; exit 1; }
-              echo "Branch CI baseline: immutable commit $ref (not an official signed historical tag)"
-            fi
-            git archive "$ref" | tar -x -C "$old"
-            php -r 'exit(json_decode(file_get_contents($argv[1]),true,512,JSON_THROW_ON_ERROR)["edition_version"]===$argv[2]?0:1);' "$old/release.json" "$baseline_version"
-            composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
-            php tools/build-release.php --dist --target-dir="$RUNNER_TEMP/container-new-dist" --json
-            (cd "$old"; composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader; php tools/build-release.php --dist --target-dir="$RUNNER_TEMP/container-old-dist" --json)
-            php bin/cajeer release:keygen --secret-key="$RUNNER_TEMP/container-upgrade.secret" --public-key="$RUNNER_TEMP/container-upgrade.pub"
-            for v in old new; do
-              if [ "$v" = old ]; then version="$baseline_version"; tree="$old"; else version=${FORUM_CURRENT_VERSION}; tree="$root"; fi
-              artifact="$RUNNER_TEMP/container-$v-dist/cajeerengine-$version-dist.zip"
-              php bin/cajeer release:sign --package="$artifact" --secret-key="$RUNNER_TEMP/container-upgrade.secret"
-              sha=$(sha256sum "$artifact" | cut -d' ' -f1)
-              sh "$tree/deploy/container/prepare.sh" "$artifact" "$RUNNER_TEMP/container-upgrade.pub" "$sha" "$version"
-              printf 'CE_RELEASE_VERSION=%s\nCE_RELEASE_SHA256=%s\n' "$version" "$sha" > "$RUNNER_TEMP/container-$v.env"
-            done
-            rm -f "$RUNNER_TEMP/container-upgrade.secret"
+            baseline_version=1.5.12
+            python3 tools/ci-source-baseline.py verify --directory "$baseline" --candidate "$candidate"
+            python3 tools/ci-source-baseline.py extract --directory "$old"
           fi
+          echo "FORUM_COMPOSE_BASELINE=$baseline_version" >> "$GITHUB_ENV"
+          for v in old new; do
+            if [ "$v" = old ]; then
+              version="$baseline_version"; tree="$old"; dir="$baseline"
+            else
+              version="$FORUM_CURRENT_VERSION"; tree="$root"; dir="$candidate"
+            fi
+            artifact="$dir/cajeerengine-$version-dist.zip"
+            sha=$(sha256sum "$artifact" | cut -d' ' -f1)
+            sh "$tree/deploy/container/prepare.sh" "$artifact" "$pub" "$sha" "$version"
+            printf 'CE_RELEASE_VERSION=%s\nCE_RELEASE_SHA256=%s\n' "$version" "$sha" > "$RUNNER_TEMP/container-$v.env"
+          done
           umask 077
           secret_dir="$RUNNER_TEMP/container-upgrade-secrets"
           mkdir -p "$secret_dir"
@@ -1258,6 +1251,9 @@ jobs:
           CE_DOMAIN=forum.test
           CE_ADMIN_EMAIL=container-admin@example.invalid
           CE_NAMESPACE=container-upgrade-ci
+          CE_UPDATE_AUTO_CHECK_ENABLED=false
+          CE_RATE_LIMIT_GLOBAL=10000
+          CE_RATE_LIMIT_FORUM_SEARCH=10000
           CE_SECRETS_DIR=$secret_dir
           CE_HTTPS_PORT=18443
           CE_BIND_ADDRESS=127.0.0.1
@@ -1439,7 +1435,7 @@ jobs:
             --artifact "$dir/cajeerengine-${FORUM_CURRENT_VERSION}-dist.zip" \
             --report "$RUNNER_TEMP/forum-staging/logs" | tee "$RUNNER_TEMP/forum-staging/stdout.log"
       - name: Real OpenAI acceptance against exact signed distribution (publishing refs)
-        if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+        if: env.FORUM_RELEASE_CERTIFICATION == 'true'
         env:
           FORUM_AI_RELEASE_TEST_KEY: ${{ secrets.FORUM_AI_RELEASE_TEST_KEY }}
           FORUM_AI_LIVE_ACCEPTANCE: approved-paid-synthetic-test
@@ -1473,7 +1469,7 @@ jobs:
     needs: [release-candidate, test, postgres, mysql-search, browser, release, production-host, container-runtime, container-upgrade, backup-s3, monitoring, staging]
     # A certificate is meaningful only if every upstream matrix completed.
     # Failed predecessors remain visible through the forum-required aggregate.
-    if: ${{ always() && needs.staging.result == 'success' && needs.test.result == 'success' && needs.postgres.result == 'success' && needs['mysql-search'].result == 'success' && needs.browser.result == 'success' && needs.release.result == 'success' && needs['production-host'].result == 'success' && needs['container-runtime'].result == 'success' && needs['container-upgrade'].result == 'success' && needs['backup-s3'].result == 'success' && needs.monitoring.result == 'success' && needs['release-candidate'].result == 'success' }}
+    if: ${{ always() && needs['release-candidate'].outputs.production == 'true' && needs.staging.result == 'success' && needs.test.result == 'success' && needs.postgres.result == 'success' && needs['mysql-search'].result == 'success' && needs.browser.result == 'success' && needs.release.result == 'success' && needs['production-host'].result == 'success' && needs['container-runtime'].result == 'success' && needs['container-upgrade'].result == 'success' && needs['backup-s3'].result == 'success' && needs.monitoring.result == 'success' && needs['release-candidate'].result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -1524,6 +1520,7 @@ jobs:
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/forum-certification"
+          python3 tools/ci-source-baseline.py require-production --candidate "$dir"
           cp "$RUNNER_TEMP/forum-host-evidence/production-acceptance.json" "$dir/production-acceptance.json"
           cp "$RUNNER_TEMP/forum-staging-evidence/staging-acceptance.json" "$dir/staging-acceptance.json"
           cp "$RUNNER_TEMP/forum-dr-raw/sqlite/dr096-sqlite/result.json" "$dir/dr-sqlite.json"
@@ -1547,7 +1544,7 @@ jobs:
     if: always()
     needs: [release-candidate, test, postgres, mysql-search, browser, release, production-host, container-runtime, container-upgrade, backup-s3, monitoring, staging, certification]
     steps:
-      - name: Require every test matrix to pass
+      - name: Require every test matrix and the selected certification scope to pass
         env:
           SQLITE: ${{ needs.test.result }}
           POSTGRES: ${{ needs.postgres.result }}
@@ -1562,12 +1559,22 @@ jobs:
           STAGING: ${{ needs.staging.result }}
           RELEASE_CANDIDATE: ${{ needs.release-candidate.result }}
           CERTIFICATION: ${{ needs.certification.result }}
+          CANDIDATE_SCOPE: ${{ needs.release-candidate.outputs.production }}
         run: |
           failed=0
-          for name in SQLITE POSTGRES MYSQL BROWSER RELEASE HOST CONTAINERS CONTAINER_UPGRADE BACKUP_S3 MONITORING STAGING RELEASE_CANDIDATE CERTIFICATION; do
+          for name in SQLITE POSTGRES MYSQL BROWSER RELEASE HOST CONTAINERS CONTAINER_UPGRADE BACKUP_S3 MONITORING STAGING RELEASE_CANDIDATE; do
             if [[ "${!name}" != success ]]; then
-              echo "::error::$name is ${!name}; release certification requires success"
+              echo "::error::$name is ${!name}; required CI matrix did not pass"
               failed=1
             fi
           done
+          if [[ "$CANDIDATE_SCOPE" != "$FORUM_RELEASE_CERTIFICATION" ]]; then
+            echo '::error::Missing or inconsistent candidate scope'; failed=1
+          fi
+          if [[ "$FORUM_RELEASE_CERTIFICATION" == true ]]; then
+            [[ "$CERTIFICATION" == success ]] || { echo "::error::Production certification is $CERTIFICATION"; failed=1; }
+          else
+            [[ "$FORUM_RELEASE_CERTIFICATION" == false && "$CERTIFICATION" == skipped ]] || { echo '::error::Unexpected certification scope/result'; failed=1; }
+            echo 'CI source qualification only; production publication is NOT authorized.'
+          fi
           exit "$failed"

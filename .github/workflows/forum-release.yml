@@ -154,6 +154,8 @@ jobs:
           ARTIFACT_ROOT: ${{ runner.temp }}/forum-release
         run: |
           set -euo pipefail
+          # A passing source-only CI run is not eligible even if artifacts exist.
+          python3 tools/ci-source-baseline.py require-production --candidate "$ARTIFACT_ROOT" --commit "$RELEASE_SHA" --run "$RELEASE_RUN_ID" --ref refs/heads/main
           files=()
           for mode in source dist; do
             filename="cajeerengine-${VERSION}-${mode}.zip"

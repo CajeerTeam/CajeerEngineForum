@@ -41,7 +41,10 @@ class ReleasePolicy(unittest.TestCase):
                      'python3 tools/certification-evidence.py verify'):
             self.assertIn(rule, publish, rule)
         self.assertLess(publish.index('python3 tools/final-audit.py'), publish.index('python3 tools/publish-qualified-release.py'))
-        self.assertIn('if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ]]; then', candidate)
+        self.assertIn('if [[ "$FORUM_RELEASE_CERTIFICATION" == true ]]; then', candidate)
+        self.assertIn("vars.FORUM_CERTIFY_RELEASE == 'true'", candidate)
+        self.assertIn("startsWith(github.ref, 'refs/tags/')", candidate)
+        self.assertIn('tools/ci-source-baseline.py require-production', publish)
         self.assertIn('Publishing refs require an external Ed25519 release signing key', candidate)
 
     def test_historical_release_checks_2_1_kernel_and_strict_failure(self):
