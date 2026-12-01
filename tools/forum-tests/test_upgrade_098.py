@@ -12,6 +12,45 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from release_acceptance import verify_release_sequence, chain_receipt, enable_legacy_pgsql_fts_compat
 
 class UpgradeChainRegression(unittest.TestCase):
+    def test_forum_import_cli_gate_and_exclusive_lease(self):
+        import fcntl
+        import shutil
+        from release_acceptance import ROOT, env_for_test
+        with tempfile.TemporaryDirectory() as temp:
+            site=Path(temp)
+            for name in ('bin','core','config'):
+                shutil.copytree(ROOT/name,site/name)
+            for name in ('VERSION','release.json'):
+                shutil.copy2(ROOT/name,site/name)
+            storage=site/'storage/app'; (storage/'updates').mkdir(parents=True)
+            (storage/'extensions').mkdir()
+            env=env_for_test() | {'FORUM_IMPORT_SOURCE_DSN':''}
+            args=['forum:import:run','--platform=xenforo','--snapshot=cli-gate','--confirm=import-xenforo','--json']
+            def run(*cmd):
+                result=subprocess.run(['php',str(site/'bin/cajeer'),*cmd],cwd=site,env=env,capture_output=True,text=True,timeout=10)
+                self.assertNotEqual(result.returncode,0)
+                return result.stderr
+            self.assertIn('Enable maintenance and drain',run(*args))
+            marker=storage/'maintenance.json';marker.write_text('{}')
+            # Missing DSN is a real validation failure reached only AFTER the
+            # maintenance and exclusive-lease gates (no PDO driver is needed).
+            self.assertIn('Set FORUM_IMPORT_SOURCE_DSN',run(*args))
+            self.assertIn('Maintenance active; CLI writes disabled',run('queue:push'))
+            with (storage/'operations.lock').open('r+') as lock:
+                fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+                self.assertIn('Another operation is running',run(*args))
+                fcntl.flock(lock,fcntl.LOCK_UN)
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                fcntl.flock(lock,fcntl.LOCK_UN)
+            for journal in (storage/'updates/active.json',storage/'backup-restore.json'):
+                journal.write_text('{}')
+                self.assertIn('Recovery required',run(*args))
+                journal.unlink()
+            extension=storage/'extensions/deployment.json';extension.write_text('{}')
+            self.assertIn('Enable maintenance and drain',run(*args))
+            extension.unlink()
+            self.assertIn('Set FORUM_IMPORT_SOURCE_DSN',run(*args))
+
     def test_acceptance_preserves_bearer_and_uses_assured_cookie_for_mutation(self):
         from unittest.mock import patch
         from release_acceptance import Client, AcceptanceActor, NetworkClient

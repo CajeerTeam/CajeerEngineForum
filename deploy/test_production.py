@@ -22,6 +22,39 @@ import production as p
 SITE={'domain':'deploy.example.invalid','db_host':'127.0.0.1','db_port':5432,'db_name':'cms','db_user':'cms','db_sslmode':'disable','admin_email':'admin@example.invalid'}
 
 class Safety(unittest.TestCase):
+    def test_disposable_update_fixture_rebuilds_real_admin_manifest(self):
+        from update_fixture import prepare, check_admin, next_patch
+        source=Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            shutil.copytree(source/'public/admin',root/'public/admin')
+            (root/'core/Admin').mkdir(parents=True)
+            shutil.copy2(source/'core/Admin/AdminAssetPublisher.php',root/'core/Admin')
+            for name in ('release.json','VERSION','CHANGELOG.md'):
+                shutil.copy2(source/name,root/name)
+            original=json.loads((root/'release.json').read_text())
+            old=original['edition_version']; first=next_patch(old); second=next_patch(first)
+            check_admin(root)
+            for edition in (first,second):
+                self.assertEqual(prepare(root,edition,old),edition)
+                metadata=json.loads((root/'release.json').read_text())
+                self.assertEqual(metadata['edition_version'],edition)
+                self.assertEqual(metadata['upstream_version'],original['upstream_version'])
+                self.assertEqual(metadata['upgrade_compatibility']['min_from'],old)
+                self.assertIn(f'cajeerengine-{edition}-dist.zip',metadata['distribution']['dist_artifact'])
+                self.assertIn(f'## [{edition}]',(root/'CHANGELOG.md').read_text())
+                self.assertIn(f"const FORUM_EDITION = '{edition}'",(root/'public/admin/assets/admin-app.js').read_text())
+                check_admin(root)
+            with self.assertRaises(ValueError):
+                prepare(root,second,old)
+            (root/'public/admin/assets/admin-app.css').write_text('tampered')
+            with self.assertRaises(subprocess.CalledProcessError):
+                prepare(root,next_patch(second),old)
+            (root/'.env').touch()
+            with self.assertRaisesRegex(ValueError,'uninstalled'):
+                prepare(root,next_patch(second),old)
+        self.assertEqual(next_patch('1.0.0-rc.1'),'1.0.0')
+
     def test_host_smoke_keeps_baseline_and_candidate_evidence_separate(self):
         # The acceptance command refuses to overwrite existing evidence. The
         # candidate must have its own report; certification reads only that one.

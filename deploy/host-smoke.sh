@@ -22,7 +22,7 @@ root_controlled_parents(Path(sys.argv[2]))
 PY
 umask 022
 mkdir -m 0755 "$work"
-trap 'if [[ -n ${CE_CERT_REPORT:-} && -f "$work/production-acceptance.json" ]]; then install -m 0644 "$work/production-acceptance.json" "$CE_CERT_REPORT"; fi; systemctl stop cajeerengine-scheduler.timer cajeerengine-scheduler.service cajeerengine-worker.service cajeerengine-php.service 2>/dev/null || true; if [[ ${CE_DEPLOY_KEEP:-} != yes ]]; then rm -rf /srv/cajeerengine /etc/cajeerengine-deploy /var/lib/cajeerengine-deploy "$work"; rm -f /etc/nginx/conf.d/cajeerengine.conf /etc/systemd/system/cajeerengine-{php,worker,scheduler}.service /etc/systemd/system/cajeerengine-scheduler.timer; systemctl daemon-reload; systemctl reload nginx 2>/dev/null || true; fi' EXIT
+trap 'systemctl stop cajeerengine-scheduler.timer cajeerengine-scheduler.service cajeerengine-worker.service cajeerengine-php.service 2>/dev/null || true; if [[ ${CE_DEPLOY_KEEP:-} != yes ]]; then rm -rf /srv/cajeerengine /etc/cajeerengine-deploy /var/lib/cajeerengine-deploy "$work"; rm -f /etc/nginx/conf.d/cajeerengine.conf /etc/systemd/system/cajeerengine-{php,worker,scheduler}.service /etc/systemd/system/cajeerengine-scheduler.timer; systemctl daemon-reload; systemctl reload nginx 2>/dev/null || true; fi' EXIT
 mkdir "$work/tool" "$work/inbox"
 cp -a "$source/deploy" "$source/core" "$work/tool/"
 chown -R root:root "$work"; chmod -R go-w "$work"
@@ -119,15 +119,30 @@ old="$target"
 mkdir "$work/fixture"; unzip -q "$artifact" -d "$work/fixture"
 fixture="$work/fixture/cajeerengine"
 new=$(php -r '$v=explode(".",$argv[1]); echo $v[0].".".$v[1].".".((int)$v[2]+1);' "$old")
-php -r '$f=$argv[1]."/release.json";$j=json_decode(file_get_contents($f),true,512,JSON_THROW_ON_ERROR);$j["edition_version"]=$argv[2];$j["channel"]="stable";file_put_contents($f,json_encode($j,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES)."\n");' "$fixture" "$new"
+python3 "$source/deploy/update_fixture.py" "$fixture" "$new" "$old"
 printf 'CREATE TABLE ce_deploy_probe(id INTEGER PRIMARY KEY); INVALID SQL;\n' > "$fixture/migrations/pgsql/9999_deploy_probe.sql"
 (cd "$fixture"; php tools/build-release.php --dist --target-dir="$work/broken" --json >/dev/null)
 broken="$work/broken/cajeerengine-$new-dist.zip"
 php "$source/bin/cajeer" release:sign --package="$broken" --secret-key="$work/sign.key" >/dev/null
-if "${deploy[@]}" deploy "$broken" --sha256="$(sha256sum "$broken" | cut -d' ' -f1)" --version="$new"; then echo 'Broken migration accepted'; exit 1; fi
+broken_sha=$(sha256sum "$broken" | cut -d' ' -f1)
+if "${deploy[@]}" deploy "$broken" --sha256="$broken_sha" --version="$new"; then echo 'Broken migration accepted'; exit 1; fi
+# Failure at signature/preflight is not a successful migration-rollback test.
+python3 - "$new" "$broken_sha" <<'PYROLLBACK'
+import json, sys
+from pathlib import Path
+result = json.loads(Path('/srv/cajeerengine/app/storage/app/updates/last-update.json').read_text())
+if not (result.get('state') == 'rolled_back' and result.get('target_version') == sys.argv[1]
+        and result.get('sha256') == sys.argv[2] and result.get('backup', {}).get('id')
+        and 'SQLSTATE[42601]' in result.get('error', '')):
+    raise SystemExit('Broken SQL fixture did not reach migration and verified rollback')
+PYROLLBACK
+PGPASSWORD=DeploySmokeDbPassword_92X psql -h 127.0.0.1 -U ce_deploy_smoke -d ce_deploy_smoke -Atc "SELECT to_regclass('public.ce_deploy_probe') IS NULL" | grep -qx t
 [[ $(cat /srv/cajeerengine/app/VERSION) == "$upstream" ]]
 [[ $(cd /srv/cajeerengine/app && php "$work/tool/deploy/verify.php" --identity | php -r 'echo json_decode(stream_get_contents(STDIN),true)["edition_version"];') == "$old" ]]
 http /health/ready | grep -q ready
+# A failed update pins its signed digest. Never reuse that version for changed bytes.
+new=$(php -r '$v=explode(".",$argv[1]); echo $v[0].".".$v[1].".".((int)$v[2]+1);' "$new")
+python3 "$source/deploy/update_fixture.py" "$fixture" "$new" "$old"
 printf 'CREATE TABLE ce_deploy_probe(id INTEGER PRIMARY KEY); INSERT INTO ce_deploy_probe VALUES (1);\n' > "$fixture/migrations/pgsql/9999_deploy_probe.sql"
 (cd "$fixture"; php tools/build-release.php --dist --target-dir="$work/good" --json >/dev/null)
 good="$work/good/cajeerengine-$new-dist.zip"

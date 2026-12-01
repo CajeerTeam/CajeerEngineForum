@@ -98,6 +98,7 @@ $root = dirname(__DIR__);
 $autoload = $root . '/vendor/autoload.php';
 require_once $root . '/core/Update/OperationFiles.php';
 require_once $root . '/core/Update/OperationLock.php';
+require_once $root . '/core/Update/OperationBusy.php';
 require_once $root . '/core/Console/OperationsCli.php';
 // Live, read-only GA preflight. A billable provider probe is opt-in only.
 if (($argv[1] ?? '') === 'ai:acceptance') {
@@ -154,10 +155,13 @@ if (in_array($argv[1]??'', ['extension:sign','extension:package:install','extens
     exit(\CajeerEngine\Extension\ExtensionOperations::run($root,$argv));
 }
 try {
-    $activityLease = CajeerEngine\Update\OperationLock::acquire($root, in_array($argv[1]??'', ['queue:redis-migrate','routing:rebuild','static:export','import:run','import:diff','export:create','extension:install','extension:uninstall','extension:enable','extension:disable','extension:migrate','extension:assets','extension:config','forum:search:repair','forum:search:reindex','forum:extensions:retry'],true), ($argv[1]??'')==='queue:work' && getenv('CE_UPDATE_WAIT_FOR_DRAIN')==='1');
+    $activityLease = CajeerEngine\Update\OperationLock::acquire($root, in_array($argv[1]??'', ['queue:redis-migrate','routing:rebuild','static:export','import:run','import:diff','export:create','extension:install','extension:uninstall','extension:enable','extension:disable','extension:migrate','extension:assets','extension:config','forum:search:repair','forum:search:reindex','forum:extensions:retry','forum:import:run'],true), ($argv[1]??'')==='queue:work' && getenv('CE_UPDATE_WAIT_FOR_DRAIN')==='1');
     if ((CajeerEngine\Update\OperationLock::active($root)||is_file($root.'/storage/app/backup-restore.json')) && !in_array($argv[1]??'', ['list','--version'],true)) throw new RuntimeException('Recovery required; use operational CLI.');
-    if (CajeerEngine\Update\OperationLock::maintenance($root) && !in_array($argv[1] ?? '', ['list','--version','doctor','rc:doctor','system:report','stable:status','update:check','update:prepare','update','api:lint','release:verify','admin:assets','migrate:status','migrate:verify','forum:import:accept','forum:import:status','forum:import:map','forum:import:verify','forum:import:discover','forum:import:plan','forum:search:check','forum:search:repair','forum:search:reindex','forum:runtime:check','forum:extensions:check','forum:performance:check','forum:ecosystem:check'], true)) {
+    if (CajeerEngine\Update\OperationLock::maintenance($root) && !in_array($argv[1] ?? '', ['list','--version','doctor','rc:doctor','system:report','stable:status','update:check','update:prepare','update','api:lint','release:verify','admin:assets','migrate:status','migrate:verify','forum:import:run','forum:import:accept','forum:import:status','forum:import:map','forum:import:verify','forum:import:discover','forum:import:plan','forum:search:check','forum:search:repair','forum:search:reindex','forum:runtime:check','forum:extensions:check','forum:performance:check','forum:ecosystem:check'], true)) {
         throw new RuntimeException('Maintenance active; CLI writes disabled.');
+    }
+    if (($argv[1]??'')==='forum:import:run' && (!is_file($root.'/storage/app/maintenance.json') || is_file($root.'/storage/app/extensions/deployment.json'))) {
+        throw new RuntimeException('Enable maintenance and drain all application nodes before import');
     }
 } catch (Throwable $e) { fwrite(STDERR, '[FAIL] '.$e->getMessage().PHP_EOL); exit(1); }
 
@@ -180,11 +184,10 @@ if (in_array($argv[1]??'', ['forum:import:discover','forum:import:plan','forum:i
         'forum:import:status','forum:import:map','forum:import:accept','forum:import:verify'],true)) {
     if (is_file($autoload)) require_once $autoload;
     else require_once $root.'/core/Console/NativeCli.php';
-    CajeerEngine\Console\OperationsCli::loadEnv($root);
-    $forumLease=null;
     try {
-        if (($argv[1]??'')==='forum:import:run')
-            $forumLease=CajeerEngine\Update\OperationLock::acquire($root,true);
+        // The global gate already acquired the exclusive lease for import:run.
+        // A second flock on another descriptor would conflict with our own lease.
+        CajeerEngine\Console\OperationsCli::loadEnv($root);
         $config=new CajeerEngine\Runtime\ConfigRepository($root);
         $result=CajeerEngine\Forum\Migration\ForumMigrationCli::run($root,$config,$argv);
         $code=($result['ok']??false)?0:1;
@@ -193,7 +196,7 @@ if (in_array($argv[1]??'', ['forum:import:discover','forum:import:plan','forum:i
         fwrite(STDERR,'[FAIL] '.$e->getMessage().PHP_EOL);
         $code=1;
     }finally{
-        if($forumLease!==null)CajeerEngine\Update\OperationLock::release($forumLease);
+        CajeerEngine\Update\OperationLock::release($activityLease);
     }
     exit($code);
 }

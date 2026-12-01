@@ -12,6 +12,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -19,6 +20,9 @@ import urllib.request
 import zipfile
 
 from run import ROOT, HERE, Client as NetworkClient, ADMIN, ADMIN_PASSWORD, PASSWORD, unique_email, mail_link, profile_png
+
+sys.path.insert(0, str(ROOT / "deploy"))
+from update_fixture import prepare as prepare_update_fixture, next_patch
 
 
 _HTTP_PHASES = {}
@@ -1284,18 +1288,15 @@ def main():
             broken=unpack(artifact,work/'broken',current)
             (broken/'migrations'/args.driver/'9999_acceptance_failure.sql').write_text('CREATE TABLE ce_acceptance_failure(id INTEGER); THIS IS INVALID SQL;\n')
             # Never reuse the pinned version with a different package digest.
-            failure_version = '1.6.1' if current == '1.6.0' else current
-            if failure_version != current:
-                metadata = json.loads((broken/'release.json').read_text())
-                metadata['edition_version'] = failure_version
-                metadata['upgrade_compatibility']['min_from'] = rollback_version
-                (broken/'release.json').write_text(json.dumps(metadata).replace('cajeerengine-'+current+'-', 'cajeerengine-'+failure_version+'-')+'\n')
+            failure_version = next_patch(current)
+            prepare_update_fixture(broken, failure_version, rollback_version)
             out=work/'broken-artifacts'; out.mkdir()
             run(broken,env,report,'build-broken',['php','tools/build-release.php','--dist','--target-dir='+str(out),'--json'])
             pkg=out/f'cajeerengine-{failure_version}-dist.zip'
             run(site,env,report,'sign-broken',['php','bin/cajeer','release:sign','--package='+str(pkg),'--secret-key='+str(secret)])
             failed=json.loads(run(site,env,report,'failed-upgrade',['php','bin/cajeer','update:apply','--package='+str(pkg),'--json'],expected=1,timeout=600))
             require(failed['state']=='rolled_back' and version(site)==rollback_version and not (site/'storage/app/updates/active.json').exists(), 'Automatic rollback failed')
+            require('SQLSTATE' in failed.get('error','') and 'syntax' in failed.get('error','').lower(), 'Broken fixture did not reach the failing SQL migration')
             with http(site,env,report,'failed-rollback',port,rollback_version) as base:
                 if ecosystem:verify_ecosystem(base,state,ecosystem,rollback_version)
                 verify_data(base,state); verify_structure(base,fixture); verify_community(base,community); verify_media(base,state,fixture,media,False); verify_content(base,state,fixture,content)
