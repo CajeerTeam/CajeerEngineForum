@@ -30,6 +30,8 @@ getent passwd cajeerengine >/dev/null || useradd --system --gid www-data --home-
 mkdir -p /etc/cajeerengine-deploy/tls
 chmod 0700 /etc/cajeerengine-deploy/tls
 # CI test credentials are disposable only. PostgreSQL role owns only its dedicated DB.
+# As in the disposable Compose profile, discovery is tested separately with
+# deterministic transports; a live GitHub outage must not gate this host test.
 export PGPASSWORD=${CE_DB_PASSWORD:?Postgres CI administrator password required}
 psql -h 127.0.0.1 -U "${CE_DB_USER:?}" -d postgres -v ON_ERROR_STOP=1 <<'SQL'
 CREATE ROLE ce_deploy_smoke LOGIN CREATEDB PASSWORD 'DeploySmokeDbPassword_92X';
@@ -37,7 +39,7 @@ CREATE DATABASE ce_deploy_smoke OWNER ce_deploy_smoke;
 SQL
 unset PGPASSWORD
 cat >/etc/cajeerengine-deploy/site.json <<'JSON'
-{"domain":"deploy.example.invalid","db_host":"127.0.0.1","db_port":5432,"db_name":"ce_deploy_smoke","db_user":"ce_deploy_smoke","db_sslmode":"disable","admin_email":"deploy@example.invalid"}
+{"domain":"deploy.example.invalid","db_host":"127.0.0.1","db_port":5432,"db_name":"ce_deploy_smoke","db_user":"ce_deploy_smoke","db_sslmode":"disable","admin_email":"deploy@example.invalid","update_auto_check_enabled":false}
 JSON
 (umask 077; printf '%s\n' '{"db_password":"DeploySmokeDbPassword_92X","admin_password":"DeploySmokeAdmin-9X!"}' >/etc/cajeerengine-deploy/install-secrets.json)
 openssl req -x509 -nodes -newkey rsa:2048 -days 3 -subj '/CN=deploy.example.invalid' -addext 'subjectAltName=DNS:deploy.example.invalid' -keyout /etc/cajeerengine-deploy/tls/privkey.pem -out /etc/cajeerengine-deploy/tls/fullchain.pem >/dev/null 2>&1
@@ -58,9 +60,20 @@ cp "$baseline" "$work/inbox/original.zip"; chmod 0644 "$work/inbox/original.zip"
 php "$source/bin/cajeer" release:sign --package="$work/inbox/original.zip" --secret-key="$work/sign.key" >/dev/null
 sha=$(sha256sum "$work/inbox/original.zip" | cut -d' ' -f1)
 deploy=(python3 "$work/tool/deploy/production.py")
+# Verify the disposable policy from the actual installed application. The
+# separate discovery regression still exercises the enabled scheduler task.
+assert_discovery_disabled() {
+  runuser -u cajeerengine -g www-data -- /usr/bin/php8.4 -r '
+    $root=$argv[1]; require $root."/vendor/autoload.php";
+    (new \Symfony\Component\Dotenv\Dotenv())->usePutenv()->loadEnv($root."/.env");
+    $config=new \CajeerEngine\Runtime\ConfigRepository($root);
+    exit(getenv("UPDATE_AUTO_CHECK_ENABLED")==="false" && !(new \CajeerEngine\Update\AutomaticReleaseDiscovery($config))->enabled()?0:1);
+  ' /srv/cajeerengine/app
+}
 "${deploy[@]}" deploy "$work/inbox/original.zip" --sha256="$sha" --version="$old" --dry-run
 [[ ! -e /srv/cajeerengine/app && ! -e /var/lib/cajeerengine-deploy/maintenance ]]
 "${deploy[@]}" deploy "$work/inbox/original.zip" --sha256="$sha" --version="$old"
+assert_discovery_disabled
 "${deploy[@]}" verify --ca /etc/cajeerengine-deploy/tls/fullchain.pem
 http() { curl --noproxy '*' --silent --show-error --fail --resolve deploy.example.invalid:443:127.0.0.1 --cacert /etc/cajeerengine-deploy/tls/fullchain.pem "https://deploy.example.invalid$1" "${@:2}"; }
 http /health/ready | grep -q 'ready'
@@ -102,6 +115,7 @@ current_sha=$(sha256sum "$work/inbox/current.zip" | cut -d' ' -f1)
 "${deploy[@]}" deploy "$work/inbox/current.zip" --sha256="$current_sha" --version="$target" --dry-run
 http /health/ready | grep -q ready
 "${deploy[@]}" deploy "$work/inbox/current.zip" --sha256="$current_sha" --version="$target"
+assert_discovery_disabled
 "${deploy[@]}" verify --ca /etc/cajeerengine-deploy/tls/fullchain.pem
 http /api/v1/health | php -r '$j=json_decode(stream_get_contents(STDIN),true,512,JSON_THROW_ON_ERROR);exit(($j["edition_version"]===$argv[1] && $j["version"]===$argv[2])?0:1);' "$target" "$upstream"
 http /api/v1/admin/dashboard -H "Authorization: Bearer $token" >/dev/null

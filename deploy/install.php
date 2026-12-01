@@ -69,6 +69,14 @@ function deploymentDatabasePreflight(array $options, string &$phase): void
     $maintenance->query('SELECT 1'); $maintenance=null;
 }
 
+/** Optional host-owned policy. Unset preserves the signed release's default. */
+function deploymentDiscoverySetting(array $options): array
+{
+    if (!array_key_exists('update_auto_check_enabled',$options)) return [];
+    if (!is_bool($options['update_auto_check_enabled'])) throw new DeploymentInstallFailure('Invalid update discovery policy');
+    return ['UPDATE_AUTO_CHECK_ENABLED'=>$options['update_auto_check_enabled']?'true':'false'];
+}
+
 function deploymentInstall(bool $preflight=false): int
 {
     $phase='options';
@@ -79,6 +87,8 @@ function deploymentInstall(bool $preflight=false): int
         $root=getcwd();
         $options=json_decode(stream_get_contents(STDIN,65536),true,512,JSON_THROW_ON_ERROR);
         if (!is_array($options) || ($options['db']??null)!=='pgsql' || !preg_match('/^[A-Za-z0-9_-]{24,128}$/D',(string)($options['db_password']??''))) throw new DeploymentInstallFailure('Invalid deployment options');
+        $discovery=deploymentDiscoverySetting($options);
+        unset($options['update_auto_check_enabled']);
         foreach (['db_host','db_name','db_user'] as $field) if (!preg_match('/^[A-Za-z0-9_.-]+$/D',(string)($options[$field]??''))) throw new DeploymentInstallFailure('Invalid database option');
         if (!is_int($options['db_port']??null) || $options['db_port']<1 || $options['db_port']>65535 || !in_array($options['db_sslmode']??null,['require','verify-ca','verify-full','disable'],true)) throw new DeploymentInstallFailure('Invalid database port or TLS mode');
         if ($options['db_sslmode']==='disable' && $options['db_host']!=='127.0.0.1') throw new DeploymentInstallFailure('Unencrypted remote DB prohibited');
@@ -106,7 +116,7 @@ function deploymentInstall(bool $preflight=false): int
             'SCHEDULER_DRIVER'=>'pgsql','UPDATE_TRUSTED_PUBLIC_KEY_FILE'=>'/etc/cajeerengine-deploy/release.pub',
             'BACKUP_KEY_FILE'=>'/etc/cajeerengine-deploy/backup.key','OBSERVABILITY_METRICS_TOKEN'=>bin2hex(random_bytes(32)),
             'UPDATE_WEB_UPGRADE_ENABLED'=>'false',
-        ]);
+        ]+$discovery);
         if (!chmod($root.'/.env',0600)) throw new DeploymentInstallFailure('Cannot protect runtime environment');
         (new \Symfony\Component\Dotenv\Dotenv())->usePutenv()->loadEnv($root.'/.env');
         $phase='database-recovery';
@@ -119,9 +129,10 @@ function deploymentInstall(bool $preflight=false): int
     }
 }
 
-function deploymentCheckFinalized(): int
+function deploymentCheckFinalized(?string $discovery=null): int
 {
     try {
+        if ($discovery!==null && !in_array($discovery,['--update-auto-check=true','--update-auto-check=false'],true)) throw new DeploymentInstallFailure('Invalid update discovery policy');
         $root=getcwd();
         require $root.'/vendor/autoload.php';
         if (!is_file($root.'/storage/app/installed.lock')||is_link($root.'/storage/app/installed.lock')||!is_file($root.'/.env')||is_link($root.'/.env')||(fileperms($root.'/.env')&0077)!==0) throw new DeploymentInstallFailure('Installation not finalized');
@@ -129,6 +140,7 @@ function deploymentCheckFinalized(): int
         foreach (['SCHEDULER_DRIVER'=>'pgsql','UPDATE_TRUSTED_PUBLIC_KEY_FILE'=>'/etc/cajeerengine-deploy/release.pub','BACKUP_KEY_FILE'=>'/etc/cajeerengine-deploy/backup.key','UPDATE_WEB_UPGRADE_ENABLED'=>'false'] as $key=>$value) {
             if (getenv($key)!==$value) throw new DeploymentInstallFailure('Runtime installation configuration incomplete');
         }
+        if ($discovery!==null && getenv('UPDATE_AUTO_CHECK_ENABLED')!==substr($discovery,strlen('--update-auto-check='))) throw new DeploymentInstallFailure('Runtime update discovery policy incomplete');
         if (!preg_match('/^[a-f0-9]{64}$/D',(string)getenv('OBSERVABILITY_METRICS_TOKEN'))) throw new DeploymentInstallFailure('Metrics credential not provisioned');
         (new \CajeerEngine\Backup\DatabaseBackup($root,new \CajeerEngine\Runtime\ConfigRepository($root)))->assertRecoveryReady();
         echo "Installation finalization verified\n";
@@ -136,4 +148,4 @@ function deploymentCheckFinalized(): int
     } catch (Throwable $e) { fwrite(STDERR,deploymentInstallDiagnostic('finalization-check',$e)); return 1; }
 }
 
-if (PHP_SAPI==='cli' && realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) exit(($argv[1]??'')==='--check-finalized'?deploymentCheckFinalized():deploymentInstall(($argv[1]??'')==='--preflight'));
+if (PHP_SAPI==='cli' && realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) exit(($argv[1]??'')==='--check-finalized'?deploymentCheckFinalized($argv[2]??null):deploymentInstall(($argv[1]??'')==='--preflight'));

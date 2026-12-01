@@ -286,6 +286,79 @@ class Safety(unittest.TestCase):
             self.assertEqual(json.loads(p.JOURNAL.read_text())['state'],'deploying')
             self.assertEqual(stat.S_IMODE(p.JOURNAL.stat().st_mode),0o600)
 
+    def test_discovery_policy_explicit_and_backward_compatible(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(p,'ETC',Path(d)), patch.object(p,'root_file',lambda path,*args:path):
+            site=Path(d)/'site.json'
+            secret=Path(d)/'install-secrets.json'
+            secret.write_text(json.dumps({'db_password':'a'*32,'admin_password':'SmokeAdmin!9x'}))
+            for choice in (None,False,True):
+                values=dict(SITE)
+                if choice is not None: values['update_auto_check_enabled']=choice
+                site.write_text(json.dumps(values))
+                self.assertEqual(p.config(),values)
+                options=p.install_options(p.config())
+                if choice is None: self.assertNotIn('update_auto_check_enabled',options)
+                else: self.assertIs(options['update_auto_check_enabled'],choice)
+            for value in (None,'false',0,1,{},[]):
+                site.write_text(json.dumps({**SITE,'update_auto_check_enabled':value}))
+                with self.assertRaisesRegex(ValueError,'boolean'): p.config()
+            site.write_text(json.dumps({**SITE,'extra':True}))
+            with self.assertRaises(ValueError): p.config()
+        host=(Path(p.__file__).with_name('host-smoke.sh')).read_text()
+        self.assertIn('"update_auto_check_enabled":false',host)
+
+    @unittest.skipUnless(shutil.which('php'),'PHP CLI unavailable')
+    def test_installer_validates_discovery_policy(self):
+        installer=str(Path(p.__file__).with_name('install.php'))
+        code=('require $argv[1]; $data=json_decode($argv[2],true,512,JSON_THROW_ON_ERROR); '
+              'try { echo json_encode(deploymentDiscoverySetting($data)); } '
+              'catch (DeploymentInstallFailure $e) { fwrite(STDERR,$e->getMessage()); exit(1); }')
+        for options,expected in [({},[]),({'update_auto_check_enabled':True},{'UPDATE_AUTO_CHECK_ENABLED':'true'}),({'update_auto_check_enabled':False},{'UPDATE_AUTO_CHECK_ENABLED':'false'})]:
+            result=subprocess.run(['php','-r',code,installer,json.dumps(options)],text=True,capture_output=True,check=True)
+            self.assertEqual(json.loads(result.stdout),expected)
+        for value in (None,'false',0,1,[],{}):
+            result=subprocess.run(['php','-r',code,installer,json.dumps({'update_auto_check_enabled':value})],text=True,capture_output=True)
+            self.assertEqual(result.returncode,1)
+            self.assertEqual(result.stderr,'Invalid update discovery policy')
+        result=subprocess.run(['php',installer,'--check-finalized','--update-auto-check=invalid'],text=True,capture_output=True)
+        self.assertEqual(result.returncode,1)
+        self.assertIn('Invalid update discovery policy',result.stderr)
+
+    def test_resume_checks_explicit_discovery_policy(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(p,'APP',Path(d)):
+            j={'state':'installing','version':'1.5.12','sha256':'a'*64,'previous':None}
+            flags={'env':True,'installed':True}
+            for value in (False,True):
+                with patch.object(p,'verify_installed'), patch.object(p,'app_run',return_value=json.dumps(flags)) as runner:
+                    p.resume_install(j,{**SITE,'update_auto_check_enabled':value})
+                    runner.assert_called_with(p.TOOL/'install.php','--check-finalized','--update-auto-check='+str(value).lower())
+
+    def test_scheduler_failure_is_not_ignored_and_diagnostics_are_safe(self):
+        import contextlib
+        import io
+        failure=subprocess.CalledProcessError(1,['systemctl','start',p.SCHEDULER])
+        journal='\n'.join(['[FAIL] Scheduler task updates.discover_releases type=RuntimeException',
+            '[FAIL] Scheduler task security.cleanup type=RuntimeException',
+            '[FAIL] Scheduler task invented.secret type=RuntimeException',
+            '[FAIL] Scheduler task updates.discover_releases type=SECRET-PASSWORD',
+            'private payload: TOP-SECRET','[FAIL] Extension scheduler task'])
+        with patch.object(p,'run',side_effect=[failure,None,journal]) as run, contextlib.redirect_stderr(io.StringIO()) as out:
+            with self.assertRaises(subprocess.CalledProcessError) as error: p.start_scheduler()
+            self.assertIs(error.exception,failure)
+            self.assertEqual(run.call_args_list[0].args,('systemctl','start',p.SCHEDULER))
+            self.assertEqual(run.call_count,3)
+            self.assertIn('updates.discover_releases',out.getvalue())
+            self.assertIn('security.cleanup',out.getvalue())
+            self.assertIn('extensions',out.getvalue())
+            for sensitive in ('TOP-SECRET','invented.secret','SECRET-PASSWORD','RuntimeException'):
+                self.assertNotIn(sensitive,out.getvalue())
+        with patch.object(p,'run') as run:
+            p.start_scheduler()
+            run.assert_called_once_with('systemctl','start',p.SCHEDULER)
+        with patch.object(p,'run',side_effect=[failure,FileNotFoundError(),FileNotFoundError()]), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError) as error: p.start_scheduler()
+            self.assertIs(error.exception,failure)
+
     def test_extract_rejects_unsafe(self):
         for name,mode in [('cajeerengine/../../escape',stat.S_IFREG),('cajeerengine/public/link',stat.S_IFLNK),('cajeerengine/a\\b',stat.S_IFREG),('/etc/passwd',stat.S_IFREG),('cajeerengine/a/',stat.S_IFDIR)]:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as d:

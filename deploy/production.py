@@ -117,8 +117,11 @@ def root_file(path, private=False):
 
 def config():
     c=json.loads(root_file(ETC/'site.json').read_text())
-    if set(c) != {'domain','db_host','db_port','db_name','db_user','db_sslmode','admin_email'}:
+    required={'domain','db_host','db_port','db_name','db_user','db_sslmode','admin_email'}
+    if not isinstance(c,dict) or not required <= set(c) or set(c)-required-{'update_auto_check_enabled'}:
         raise ValueError('Unexpected or missing site.json fields')
+    if 'update_auto_check_enabled' in c and type(c['update_auto_check_enabled']) is not bool:
+        raise ValueError('update_auto_check_enabled must be a boolean')
     if not isinstance(c['domain'],str) or not re.fullmatch(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',c['domain']):
         raise ValueError('A lowercase DNS hostname is required')
     for k in ('db_host','db_name','db_user'):
@@ -511,6 +514,47 @@ def verify_installed(version,sha256):
     app_run(TOOL/'verify.php',STATE/'artifacts'/(sha256+'.zip'),ETC/'release.pub',sha256,version,'--installed')
 
 
+# Only these fixed identifiers/statuses may be copied from scheduler diagnostics.
+SCHEDULER_TASKS = frozenset(('security.cleanup','tmp.cleanup','queue.recover',
+    'forum.jobs.dispatch','queue.cleanup_processed','search.index_published',
+    'webhooks.dispatch_pending','updates.discover_releases','updates.notifications.dispatch',
+    'observability.export_traces','ai.automation.dispatch','analytics.sync_reports'))
+
+
+def scheduler_failure_diagnostics():
+    # Inspect before the failure handler stops the unit. Do not dump arbitrary
+    # journal output: it may contain private extension or transport payloads.
+    try:
+        run('systemctl','show',SCHEDULER,
+            '--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,ConditionResult',timeout=10)
+    except (OSError,UnicodeError,subprocess.SubprocessError):
+        pass
+    try:
+        journal=run('journalctl','--unit='+SCHEDULER,'--lines=300','--no-pager','--output=cat',capture=True,timeout=10)
+        failures=set()
+        for line in journal.splitlines():
+            match=re.fullmatch(r'\[FAIL\] Scheduler task ([a-z_.]+) type=([A-Za-z_][A-Za-z0-9_]{0,79})',line)
+            if match and match[1] in SCHEDULER_TASKS:
+                # Print the fixed name, not an arbitrary message or class name.
+                failures.add(match[1])
+            elif line=='[FAIL] Extension scheduler task':
+                failures.add('extensions')
+        for task in sorted(failures):
+            print('Scheduler failed task (recent journal): '+task,file=sys.stderr)
+        if not failures:
+            print('No recognized scheduler task diagnostics in recent journal',file=sys.stderr)
+    except (OSError,UnicodeError,subprocess.SubprocessError):
+        print('Scheduler diagnostics unavailable',file=sys.stderr)
+
+
+def start_scheduler():
+    try:
+        run('systemctl','start',SCHEDULER)
+    except (RuntimeError,OSError,subprocess.SubprocessError):
+        scheduler_failure_diagnostics()
+        raise
+
+
 def activate(version, sha256, site):
     verify_installed(version,sha256)
     if current_version()!=version: raise RuntimeError('Unexpected installed version')
@@ -544,7 +588,7 @@ def activate(version, sha256, site):
     else: raise RuntimeError('Queue worker did not complete a successful pass')
     # Verify a real scheduler execution while traffic is still gated. At this
     # stage external side effects may have occurred: failure requires recovery.
-    run('systemctl','start',SCHEDULER)
+    start_scheduler()
     run('systemctl','start',TIMER)
     health(version)
     for service in (FPM,WORKER,TIMER): run('systemctl','is-active','--quiet',service)
@@ -579,7 +623,10 @@ def resume_install(j,site):
     elif flags=={"env":True,"installed":True}:
         # The installer can have died after creating the install lock but before
         # final runtime configuration. Verify that step rather than guessing.
-        app_run(TOOL/"install.php","--check-finalized")
+        options=[]
+        if 'update_auto_check_enabled' in site:
+            options.append('--update-auto-check='+str(site['update_auto_check_enabled']).lower())
+        app_run(TOOL/"install.php","--check-finalized",*options)
     else:
         raise RuntimeError("Partial first installation; inspect installer state and recover explicitly")
 
