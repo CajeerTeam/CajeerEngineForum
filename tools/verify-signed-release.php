@@ -13,12 +13,16 @@ spl_autoload_register(static function (string $class) use ($root): void {
 });
 
 try {
-    if ($argc !== 3) { throw new RuntimeException('Usage: php tools/verify-signed-release.php DIRECTORY TRUSTED_ED25519_PUBLIC_KEY'); }
+    if (!in_array($argc, [3, 4], true)) { throw new RuntimeException('Usage: php tools/verify-signed-release.php DIRECTORY TRUSTED_ED25519_PUBLIC_KEY [APPROVED_HISTORICAL_RELEASE_JSON]'); }
     $dir = realpath($argv[1]);
     if ($dir === false || !is_dir($dir)) { throw new RuntimeException('Release directory missing'); }
     $key = realpath($argv[2]);
     if ($key === false || !is_file($key)) { throw new RuntimeException('Trusted key missing'); }
-    $meta = json_decode((string) file_get_contents($root . '/release.json'), true, 512, JSON_THROW_ON_ERROR);
+    $meta = json_decode((string) file_get_contents($argc === 4 ? $argv[3] : $root . '/release.json'), true, 512, JSON_THROW_ON_ERROR);
+    $upstream = $argc === 4 ? ($meta['upstream_version'] ?? null) : trim((string)file_get_contents($root . '/VERSION'));
+    if (!is_string($upstream) || $upstream !== ($meta['version'] ?? null) || $upstream !== ($meta['upstream_version'] ?? null)) {
+        throw new RuntimeException('Invalid upstream identity');
+    }
     $version = $meta['edition_version'] ?? null;
     if (($meta['edition'] ?? null) !== 'forum' || !is_string($version) || !preg_match('/^(?:\d+\.\d+\.\d+|1\.0\.0-rc\.1)$/D', $version)) {
         throw new RuntimeException('Invalid Forum Edition release identity');
@@ -41,7 +45,7 @@ try {
             throw new RuntimeException('Missing/untrusted artifact, signature or checksum: ' . $name);
         }
         $manifest = (new \CajeerEngine\Release\ReleaseArtifactVerifier())->verify($zip, $mode, $version);
-        if (($manifest['edition'] ?? null) !== 'forum' || ($manifest['upstream_version'] ?? null) !== trim((string)file_get_contents($root . '/VERSION'))) {
+        if (($manifest['edition'] ?? null) !== 'forum' || ($manifest['upstream_version'] ?? null) !== $upstream) {
             throw new RuntimeException('Wrong edition/upstream version: ' . $name);
         }
         if (!in_array('composer.lock', $manifest['files'] ?? [], true)) { throw new RuntimeException('Missing lock file: ' . $name); }

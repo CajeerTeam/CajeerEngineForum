@@ -52,6 +52,12 @@ jobs:
           php tools/build-release.php --all --target-dir="$RUNNER_TEMP/forum-candidate" --json > "$RUNNER_TEMP/forum-candidate/build-report.json"
           php bin/cajeer release:verify --dist --strict --artifact="$RUNNER_TEMP/forum-candidate/cajeerengine-${FORUM_CURRENT_VERSION}-dist.zip"
           php bin/cajeer release:verify --strict --artifact="$RUNNER_TEMP/forum-candidate/cajeerengine-${FORUM_CURRENT_VERSION}-source.zip"
+      - name: Verify configured publisher keypair (independent of baseline admission)
+        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+        env:
+          RELEASE_SECRET_B64: ${{ secrets.FORUM_RELEASE_SIGNING_KEY_B64 }}
+          RELEASE_PUBLIC_B64: ${{ vars.FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64 }}
+        run: php tools/check-release-keypair.php
       - name: Sign exact ZIP bytes and verify Ed25519 against CI/release trust root
         env:
           RELEASE_SECRET_B64: ${{ secrets.FORUM_RELEASE_SIGNING_KEY_B64 }}
@@ -257,6 +263,7 @@ jobs:
       - name: Mandatory autonomous update evidence and SLO rejection tests
         run: python tools/forum-tests/test_autonomous_qualification.py
       - run: python tools/forum-tests/test_historical_dist.py
+      - run: python tools/forum-tests/test_restore_historical_release.py
       - run: python tools/forum-tests/test_recovery_baseline.py
       - run: python tools/forum-tests/observability_sql_regression.py
       - run: php tools/forum-installer-regression.php
@@ -813,19 +820,44 @@ jobs:
           composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
           mkdir -p storage/tmp/forum-ci/release
           php tools/verify-signed-release.php "$RUNNER_TEMP/forum-current" "$RUNNER_TEMP/forum-current/ci-release.pub"
-      - name: Build authentic tagged 1.5.11 baseline
+      - name: Admit exact historical dist for release and recovery matrices
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PUBLIC_B64: ${{ vars.FORUM_RELEASE_TRUSTED_PUBLIC_KEY_B64 }}
         run: |
           set -euo pipefail
-          ref=refs/tags/v1.5.11
-          git rev-parse --verify "${ref}^{commit}"
-          git merge-base --is-ancestor "$ref" HEAD
-          mkdir -p "$RUNNER_TEMP/forum-previous"
-          git archive "$ref" | tar -x -C "$RUNNER_TEMP/forum-previous"
-          cd "$RUNNER_TEMP/forum-previous"
-          baseline=$(php -r '$v=json_decode(file_get_contents("release.json"),true,512,JSON_THROW_ON_ERROR)["edition_version"]; if($v!=="1.5.11") exit(1); echo $v;')
+          baseline=1.5.11
+          candidate="$RUNNER_TEMP/forum-current"
+          if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ]]; then
+            # Match the independent trust root and the exact baseline admitted by this run.
+            pub="$RUNNER_TEMP/forum-release-matrix.pub"
+            printf '%s\n' "$RELEASE_PUBLIC_B64" > "$pub"
+            cmp "$pub" "$candidate/ci-release.pub"
+            php tools/verify-signed-release.php "$candidate" "$pub"
+            python3 tools/fetch-historical-dist.py --version "$baseline" \
+              --directory "$RUNNER_TEMP/forum-previous-dist" --trusted-key "$pub" \
+              --expected-receipt "$candidate/historical-baseline.json" \
+              > storage/tmp/forum-ci/release/historical-baseline.json
+          else
+            # Source compatibility only: never claim this rebuilt dist was published.
+            ref=refs/tags/v1.5.11
+            if ! git rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
+              ref=''
+              for sha in $(git rev-list HEAD -- release.json); do
+                found=$(git show "$sha:release.json" | php -r 'echo json_decode(stream_get_contents(STDIN),true,512,JSON_THROW_ON_ERROR)["edition_version"]??"";')
+                if [ "$found" = "$baseline" ]; then ref="$sha"; break; fi
+              done
+              [[ -n "$ref" ]] || { echo "No historical commit for $baseline" >&2; exit 1; }
+            fi
+            git merge-base --is-ancestor "$ref" HEAD
+            mkdir -p "$RUNNER_TEMP/forum-previous"
+            git archive "$ref" | tar -x -C "$RUNNER_TEMP/forum-previous"
+            cd "$RUNNER_TEMP/forum-previous"
+            php -r 'exit(json_decode(file_get_contents("release.json"),true,512,JSON_THROW_ON_ERROR)["edition_version"]==="1.5.11"?0:1);'
+            composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
+            php tools/build-release.php --dist --target-dir="$RUNNER_TEMP/forum-previous-dist" --json
+          fi
           echo "FORUM_BASELINE_VERSION=$baseline" >> "$GITHUB_ENV"
-          composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
-          php tools/build-release.php --dist --target-dir="$RUNNER_TEMP/forum-previous-dist" --json
       - name: Clean install, live HTTP, identity and corrupt-ledger rejection
         env:
           FORUM_TEST_RELEASE_DB: forum_test_release_clean
@@ -1155,11 +1187,14 @@ jobs:
             pub="$RUNNER_TEMP/container-upgrade.pub"
             printf '%s\n' "$RELEASE_PUBLIC_B64" > "$pub"
             baseline_receipt="$RUNNER_TEMP/container-baseline.json"
-            python3 tools/fetch-historical-dist.py --version "$baseline_version" --directory "$RUNNER_TEMP/container-old-dist" --trusted-key "$pub" > "$baseline_receipt"
-            [[ "$CANDIDATE_RESULT" == success ]] || { echo 'No admitted signed target candidate for this run' >&2; exit 1; }
             candidate="$RUNNER_TEMP/forum-container-candidate"
-            # Detect any historical release change between candidate admission and upgrade.
-            cmp "$baseline_receipt" "$candidate/historical-baseline.json"
+            expected=()
+            if [[ "$CANDIDATE_RESULT" == success ]]; then
+              expected=(--expected-receipt "$candidate/historical-baseline.json")
+            fi
+            python3 tools/fetch-historical-dist.py --version "$baseline_version" --directory "$RUNNER_TEMP/container-old-dist" --trusted-key "$pub" "${expected[@]}" > "$baseline_receipt"
+            [[ "$CANDIDATE_RESULT" == success ]] || { echo 'No admitted signed target candidate for this run' >&2; exit 1; }
+            # The fetcher rejects different verified historical bytes and removes the failed download.
             cmp "$pub" "$candidate/ci-release.pub"
             php tools/verify-signed-release.php "$candidate" "$pub"
             ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$baseline_receipt")
@@ -1528,16 +1563,11 @@ jobs:
           RELEASE_CANDIDATE: ${{ needs.release-candidate.result }}
           CERTIFICATION: ${{ needs.certification.result }}
         run: |
-          test "$SQLITE" = success
-          test "$POSTGRES" = success
-          test "$MYSQL" = success
-          test "$BROWSER" = success
-          test "$RELEASE" = success
-          test "$HOST" = success
-          test "$CONTAINERS" = success
-          test "$CONTAINER_UPGRADE" = success
-          test "$BACKUP_S3" = success
-          test "$MONITORING" = success
-          test "$STAGING" = success
-          test "$RELEASE_CANDIDATE" = success
-          test "$CERTIFICATION" = success
+          failed=0
+          for name in SQLITE POSTGRES MYSQL BROWSER RELEASE HOST CONTAINERS CONTAINER_UPGRADE BACKUP_S3 MONITORING STAGING RELEASE_CANDIDATE CERTIFICATION; do
+            if [[ "${!name}" != success ]]; then
+              echo "::error::$name is ${!name}; release certification requires success"
+              failed=1
+            fi
+          done
+          exit "$failed"

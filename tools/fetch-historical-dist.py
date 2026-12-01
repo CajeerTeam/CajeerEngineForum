@@ -169,8 +169,23 @@ def verify_backup(root, directory, key, version, commit):
             'published': False, 'runtime_verified': False}
 
 
-def fetch(root, directory, key, version):
+def read_expected_receipt(path, version):
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 4096,
+            'Expected regular candidate admission receipt')
+    receipt = json.loads(path.read_text())
+    require(isinstance(receipt, dict) and set(receipt) == {'version', 'commit', 'sha256'}
+            and receipt['version'] == version
+            and isinstance(receipt['commit'], str) and re.fullmatch(r'[a-f0-9]{40}', receipt['commit'])
+            and isinstance(receipt['sha256'], str) and re.fullmatch(r'[a-f0-9]{64}', receipt['sha256']),
+            'Invalid candidate admission receipt')
+    return receipt
+
+
+def fetch(root, directory, key, version, expected_receipt=None):
+    expected = read_expected_receipt(expected_receipt, version) if expected_receipt is not None else None
     commit, metadata, release, assets = preflight(root, key, version)
+    if expected is not None:
+        require(commit == expected['commit'], 'Historical commit differs from candidate admission')
     # A failed download or verification must not leave a usable baseline directory.
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
@@ -179,6 +194,8 @@ def fetch(root, directory, key, version):
             args += ['--pattern', name]
         subprocess.run(args, cwd=root, check=True, timeout=300)
         sha = verify_local(root, directory, key, version, metadata, assets)
+        if expected is not None:
+            require(sha == expected['sha256'], 'Historical dist differs from candidate admission')
         # Detect a tag move or asset replacement while fetching.
         after = json.loads(command(root, 'gh', 'api', f'repos/{REPO}/releases/tags/v{version}'))
         require(release_assets(after, version, commit) == assets and after.get('id') == release.get('id'),
@@ -197,12 +214,15 @@ def main():
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--trusted-key', type=Path, required=True)
     parser.add_argument('--verify-backup-commit', metavar='SHA', help='Read-only offline validation against a separately authenticated full commit SHA; does not publish or certify runtime')
+    parser.add_argument('--expected-receipt', type=Path, help='Require the same verified commit and dist SHA256 as candidate admission; online only')
     args = parser.parse_args()
+    if args.verify_backup_commit and args.expected_receipt:
+        parser.error('--expected-receipt cannot be used for offline backup verification')
     try:
         if args.verify_backup_commit:
             result = verify_backup(ROOT, args.directory.absolute(), args.trusted_key.absolute(), args.version, args.verify_backup_commit)
         else:
-            result = fetch(ROOT, args.directory.absolute(), args.trusted_key.absolute(), args.version)
+            result = fetch(ROOT, args.directory.absolute(), args.trusted_key.absolute(), args.version, args.expected_receipt)
         print(json.dumps(result, sort_keys=True))
     except (ValueError, KeyError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
         print('Historical baseline rejected: ' + str(exc), file=sys.stderr)

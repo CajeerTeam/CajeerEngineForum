@@ -104,9 +104,35 @@ class HistoricalDist(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0)
         return patch.multiple(historical, command=command), patch.object(historical.subprocess, 'run', run)
 
-    def fetch(self, **kwargs):
+    def fetch(self, expected_receipt=None, **kwargs):
         first, second = self.fake_transport(**kwargs)
-        with first, second: return historical.fetch(self.repo, self.output, self.key, VERSION)
+        with first, second: return historical.fetch(self.repo, self.output, self.key, VERSION, expected_receipt)
+
+    def test_exact_candidate_receipt_required(self):
+        receipt = self.work / 'expected.json'
+        expected = {'version': VERSION, 'commit': self.commit, 'sha256': historical.digest(self.package)}
+        receipt.write_text(json.dumps(expected))
+        self.assertEqual(self.fetch(expected_receipt=receipt), expected)
+        shutil.rmtree(self.output)
+        # Even another valid release at the same version cannot replace admitted bytes.
+        for change, message in [({'commit':'b'*40}, 'commit differs'),
+                                ({'sha256':'0'*64}, 'dist differs'),
+                                ({'version':'1.6.0'}, 'Invalid candidate admission receipt'),
+                                ({'scope':'offline-backup-only'}, 'Invalid candidate admission receipt')]:
+            with self.subTest(change=change):
+                receipt.write_text(json.dumps(dict(expected, **change)))
+                with self.assertRaisesRegex(ValueError, message):
+                    self.fetch(expected_receipt=receipt)
+                self.assertFalse(self.output.exists())
+
+    def test_missing_or_symlink_candidate_receipt_is_rejected(self):
+        receipt = self.work / 'expected.json'
+        with self.assertRaisesRegex(ValueError, 'regular candidate admission receipt'):
+            self.fetch(expected_receipt=receipt)
+        receipt.symlink_to(self.key)
+        with self.assertRaisesRegex(ValueError, 'regular candidate admission receipt'):
+            self.fetch(expected_receipt=receipt)
+        self.assertFalse(self.output.exists())
 
     def test_exact_download_and_immutable_receipt(self):
         self.assertEqual(self.fetch(), {'version':VERSION,'commit':self.commit,'sha256':historical.digest(self.package)})
